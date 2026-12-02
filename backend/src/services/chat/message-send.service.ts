@@ -1,5 +1,4 @@
 import type { Request, Response } from 'express';
-import type { PoolClient } from 'pg';
 import { pool } from '../../lib/db.js';
 import { ApiError } from '../../utils/error.util.js';
 import {buildMessageDedupeToken, completeMessageDedupToken, 
@@ -28,7 +27,6 @@ async function isEitherUserBlocked(userA: string, userB: string): Promise<boolea
 }
 
 export async function handleSendMessage(req: Request, res: Response) {
-  let client: PoolClient | null = null;
   try {
     const userId = req.user?.userId;
     const {
@@ -122,12 +120,11 @@ export async function handleSendMessage(req: Request, res: Response) {
       }
     }
 
-    const transactionClient = await pool.connect();
-    client = transactionClient;
-    await transactionClient.query('BEGIN');
-
-    const result = await transactionClient.query(
-      `INSERT INTO chat_messages (
+    // One statement instead of connect + BEGIN + INSERT + UPDATE + COMMIT.
+    // A single statement is atomic, and this saves four database round trips.
+    const result = await pool.query(
+      `WITH inserted AS (
+      INSERT INTO chat_messages (
         conversation_id,
         sender_id,
         message_type,
@@ -143,7 +140,12 @@ export async function handleSendMessage(req: Request, res: Response) {
         key_id,
         parent_message_id
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, false, NULL, $11, $12)
-      RETURNING *`,
+      RETURNING *
+      ), touched AS (
+        UPDATE chat_conversations SET last_message_at = NOW()
+        WHERE conversation_id = $1
+      )
+      SELECT * FROM inserted`,
       [
         conversationId,
         userId,
@@ -164,15 +166,6 @@ export async function handleSendMessage(req: Request, res: Response) {
     if (!message) {
       throw new ApiError(500, 'Failed to create message');
     }
-
-    await transactionClient.query(
-      'UPDATE chat_conversations SET last_message_at = NOW() WHERE conversation_id = $1',
-      [conversationId]
-    );
-
-    await transactionClient.query('COMMIT');
-    transactionClient.release();
-    client = null;
 
     await completeMessageDedupToken(dedupeToken, String(message.message_id));
 
@@ -195,16 +188,6 @@ export async function handleSendMessage(req: Request, res: Response) {
     });
   }
   catch (error) {
-    if (client) {
-      const rollbackClient = client;
-      try {
-        await rollbackClient.query('ROLLBACK');
-      } catch {
-        // Ignore rollback errors.
-      } finally {
-        rollbackClient.release();
-      }
-    }
     console.error('[MSGES] Send regular message error:', error);
     if (error instanceof ApiError) throw error;
     throw new ApiError(500, 'Failed to send regular message');

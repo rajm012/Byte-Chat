@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
+import { getClientIp } from '../middleware/clientKey.js';
 import { v4 as uuidv4 } from 'uuid';
 import { pool } from '../lib/db.js';
 import { redis } from '../lib/redis.js';
@@ -93,7 +94,7 @@ export async function cancelAllSessionsHandler(req: Request, res: Response) {
     res.clearCookie('refreshToken');
 
     // Audit log
-    const ipAddress = req.ip || req.socket.remoteAddress || '0.0.0.0';
+    const ipAddress = getClientIp(req) || '0.0.0.0';
     try {
       await pool.query(
         `SELECT log_audit_event(
@@ -290,7 +291,7 @@ export async function signup(req: Request, res: Response) {
 
     // Generate email and send OTP
     const email = generateEmail(fullRollNo);
-    const ipAddress = req.ip || req.socket.remoteAddress || 'unknown';
+    const ipAddress = getClientIp(req) || 'unknown';
     const emailSent = await sendOTPEmail({
       to: email,
       otp,
@@ -420,7 +421,7 @@ export async function verifyOTP(req: Request, res: Response) {
     );
 
     // Log audit event
-    const ipAddress = req.ip || req.socket.remoteAddress || 'unknown';
+    const ipAddress = getClientIp(req) || 'unknown';
     try {
       await pool.query(
         `SELECT log_audit_event(
@@ -501,7 +502,7 @@ export async function login(req: Request, res: Response) {
 
     // Login Protection: Check attempts
     const hour = Math.floor(Date.now() / 3600000);
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const ip = getClientIp(req) || 'unknown';
     const attemptKey = `login_attempts:${ip}:${hour}`;
 
     const attempts = await redis.incr(attemptKey);
@@ -575,7 +576,7 @@ export async function login(req: Request, res: Response) {
 
     // Verify password
     const isPasswordValid = await verifyPassword(user.password_hash, password);
-    const ipAddress = req.ip || req.socket.remoteAddress || 'unknown';
+    const ipAddress = getClientIp(req) || 'unknown';
 
     if (!isPasswordValid) {
       // Log failed login attempt
@@ -690,7 +691,7 @@ export async function forgotPassword(req: Request, res: Response) {
       });
     }
 
-    const ipAddress = req.ip || req.socket.remoteAddress || 'unknown';
+    const ipAddress = getClientIp(req) || 'unknown';
     const sendAttemptInfo = await incrementOtpSendAttempts('password_reset', normalizedRollNo, ipAddress);
     if (isOtpSendRateLimited(sendAttemptInfo)) {
       return res.status(429).json({
@@ -883,7 +884,7 @@ export async function resetPassword(req: Request, res: Response) {
     await clearPasswordResetState(normalizedRollNo);
 
     // Log audit event
-    const ipAddress = req.ip || req.socket.remoteAddress || 'unknown';
+    const ipAddress = getClientIp(req) || 'unknown';
     try {
       await pool.query(
         `SELECT log_audit_event(
@@ -935,7 +936,7 @@ export async function logout(req: Request, res: Response) {
       // Log audit event
       if (userId) {
         await invalidateUserPermissionCache(userId);
-        const ipAddress = req.ip || req.socket.remoteAddress || 'unknown';
+        const ipAddress = getClientIp(req) || 'unknown';
         try {
           await pool.query(
             `SELECT log_audit_event(

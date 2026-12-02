@@ -60,32 +60,48 @@ async function writePoolSnapshotToRedis(reason = 'periodic'): Promise<void> {
 }
 
 // Create PostgreSQL connection pool
+// Supabase's pooler (port 6543) multiplexes connections itself, so a small
+// client-side pool is enough and avoids exhausting the free-tier limits.
+const poolMax = Number(process.env.DB_POOL_MAX) || 15;
+
 export const pool = new Pool({
   connectionString: config.database.url,
-  max: 50, // Maximum number of clients in the pool
+  max: poolMax,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 10000, // 10 seconds for initial connection
-  ssl: {
-    rejectUnauthorized: false // Required for Supabase
-  }
+  // Supabase requires TLS. Set DB_SSL=false only for a local Postgres.
+  ssl: process.env.DB_SSL === 'false' ? false : { rejectUnauthorized: false },
 });
 
+// Last state written to Redis, so successful queries do not each trigger a
+// Redis write. Only state changes (and slow queries) are recorded.
+let lastRecordedDbState: 'healthy' | 'degraded' | null = null;
+
+function recordDbState(
+  status: 'healthy' | 'degraded',
+  metadata?: { reason?: string; errorMessage?: string; queryDurationMs?: number },
+): void {
+  if (status === 'healthy' && lastRecordedDbState === 'healthy') return;
+  lastRecordedDbState = status;
+  void markDatabaseState(status, metadata);
+}
+
 // Test connection on startup
+let loggedFirstConnect = false;
 pool.on('connect', () => {
-  console.log('✅ Database connected successfully');
-  void markDatabaseState('healthy', { reason: 'pool_connect' });
+  if (!loggedFirstConnect) {
+    loggedFirstConnect = true;
+    console.log('✅ Database connected successfully');
+  }
+  recordDbState('healthy', { reason: 'pool_connect' });
 });
 
 pool.on('error', (err) => {
   console.error('❌ Unexpected database error:', err);
-  void markDatabaseState('degraded', {
+  recordDbState('degraded', {
     reason: 'pool_error',
     errorMessage: err instanceof Error ? err.message : String(err),
   });
-});
-
-pool.on('acquire', () => {
-  void writePoolSnapshotToRedis('pool_acquire');
 });
 
 // // Helper function to execute queries
@@ -122,13 +138,13 @@ export async function query<T extends pg.QueryResultRow = any>(
     if (duration > 1500) {
       void writePoolSnapshotToRedis('slow_query');
     }
-    void markDatabaseState('healthy', { reason: 'query_ok', queryDurationMs: duration });
+    recordDbState('healthy', { reason: 'query_ok', queryDurationMs: duration });
 
     return res;
   } 
   catch (error) {
     console.error('Database query error:', { text, error });
-    void markDatabaseState('degraded', {
+    recordDbState('degraded', {
       reason: 'query_error',
       errorMessage: error instanceof Error ? error.message : String(error),
     });
@@ -144,9 +160,12 @@ export function startDbPoolMonitor(intervalMs = 10000): void {
 
   setInterval(() => {
     void writePoolSnapshotToRedis('periodic');
+    // Refresh the state key (it expires after 120s) now that successful
+    // queries no longer rewrite it on every call.
+    void markDatabaseState(lastRecordedDbState ?? 'healthy', { reason: 'periodic' });
   }, safeIntervalMs);
 
-  void markDatabaseState('healthy', { reason: 'monitor_start' });
+  recordDbState('healthy', { reason: 'monitor_start' });
 }
 
 export async function getDbFailoverState(): Promise<'primary' | 'degraded' | 'unknown'> {
