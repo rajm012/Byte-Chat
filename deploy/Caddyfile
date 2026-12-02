@@ -1,0 +1,12 @@
+# Reverse proxy for ByteChat. Caddy obtains and renews HTTPS certificates
+# automatically. WebSockets (Socket.IO) are proxied without extra config.
+
+{$APP_DOMAIN}, www.{$APP_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy frontend:3000
+}
+
+{$API_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy backend:3001
+}
