@@ -3,6 +3,7 @@ import type { Server as HTTPServer } from 'http';
 import jwt from 'jsonwebtoken';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { config } from '../config/index.js';
+import { isAllowedOrigin } from '../config/cors.js';
 import { query } from '../lib/db.js';
 import { redis } from '../lib/redis.js';
 import { getSession } from '../services/session.service.js';
@@ -153,16 +154,10 @@ async function getPresenceTargetIds(userId: string): Promise<{ conversationIds: 
 
 export function initializeSocket(httpServer: HTTPServer) {
   maybeStartSocketMetricsLogger();
-  const allowedOrigins = [
-    'http://localhost:3000',
-    'https://localhost:3000',
-    config.cors.frontendUrl
-  ];
-
   const io = new SocketServer(httpServer, {
     cors: {
       origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-        if (!origin || allowedOrigins.includes(origin) || origin.endsWith('.trycloudflare.com')) {
+        if (!origin || isAllowedOrigin(origin)) {
           callback(null, true);
         } else {
           callback(new Error('Not allowed by CORS'));

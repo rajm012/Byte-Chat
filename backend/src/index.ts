@@ -7,9 +7,9 @@ import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { config } from './config/index.js';
+import { isAllowedOrigin } from './config/cors.js';
 import {getDbFailoverState, pool, startDbPoolMonitor} from './lib/db.js';
 import authRoutes from './routes/auth.routes.js';
-import testRoutes from './routes/test.routes.js';
 import profileRoutes from './routes/profile.routes.js';
 import anonymousRoutes from './routes/anonymous.routes.js';
 import settingsRoutes from './routes/settings.routes.js';
@@ -62,17 +62,11 @@ app.use(compression({
 app.use(helmet());
 
 // CORS
-const allowedOrigins = [
-  'http://localhost:3000',
-  'https://localhost:3000',
-  config.cors.frontendUrl
-];
-
 app.use(cors({
   origin: (origin, callback) => {
     // allow requests with no origin (like mobile apps or curl requests)
     if (!origin) return callback(null, true);
-    if (allowedOrigins.includes(origin) || origin.endsWith('.trycloudflare.com')) {
+    if (isAllowedOrigin(origin)) {
       callback(null, true);
     } else {
       callback(new Error('Not allowed by CORS'));
@@ -114,7 +108,6 @@ import { rateLimiter } from './middleware/rateLimiter.js';
 app.use('/api', rateLimiter);
 
 app.use('/api/auth', authRoutes);
-app.use('/api/test', testRoutes);
 app.use('/api/profile', profileRoutes);
 app.use('/api/anonymous', anonymousRoutes);
 app.use('/api/settings', settingsRoutes);
