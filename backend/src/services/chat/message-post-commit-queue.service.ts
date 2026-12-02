@@ -7,7 +7,7 @@ import { incrementUnread } from '../unread.service.js';
 import { pushNotification } from '../notification.service.js';
 import { getUserProfileCached } from '../userProfileCache.service.js';
 import {getEncryptedSessionKeyCached} from '../messageDeliveryOptimization.service.js';
-import { warmRegularConversationCacheForUsers } from './conversation.service.js';
+import { cacheKeys, deleteCacheKeys } from '../../utils/cache.util.js';
 
 const MESSAGE_POST_COMMIT_STREAM_KEY = 'queue:chat:message-post-commit';
 const MESSAGE_POST_COMMIT_GROUP = 'chat-message-post-commit-workers';
@@ -153,32 +153,39 @@ export async function processRegularMessagePostCommitJob(job: RegularMessagePost
     isUserOnline(job.recipientId),
   ]);
 
-  await Promise.all([
-    // CACHE DISABLED: Removed bumpMessagesCacheVersion
-    warmRegularConversationCacheForUsers([job.senderId, job.recipientId]),
-    // CACHE DISABLED: Removed cacheMessage
-    incrementUnread(job.recipientId, job.conversationId),
-  ]);
-
-  if (!online) {
-    await queueOfflineMessage(job.recipientId, message, job.dedupeToken);
-  }
-
-  await pushNotification(job.recipientId, {
-    type: 'new_message',
-    conversationId: job.conversationId,
-    message: 'You received a new message',
-    senderId: job.senderId,
-    messageType: job.messageType,
-    timestamp: Date.now(),
-  });
-
+  // Deliver first: the recipient should not wait on bookkeeping.
   emitToConversation(job.conversationId, 'new-message', {
     ...message,
     user_session_key: recipientSessionKey,
     sender: senderProfile,
     is_my_message: false,
   });
+
+  // Bookkeeping runs in parallel; one failing step must not block the others.
+  const results = await Promise.allSettled([
+    // Invalidate instead of rebuilding both users' full conversation lists on
+    // every message; the list is rebuilt lazily on the next read.
+    deleteCacheKeys([
+      cacheKeys.userConversations(job.senderId),
+      cacheKeys.userConversations(job.recipientId),
+    ]),
+    incrementUnread(job.recipientId, job.conversationId),
+    online ? Promise.resolve() : queueOfflineMessage(job.recipientId, message, job.dedupeToken),
+    pushNotification(job.recipientId, {
+      type: 'new_message',
+      conversationId: job.conversationId,
+      message: 'You received a new message',
+      senderId: job.senderId,
+      messageType: job.messageType,
+      timestamp: Date.now(),
+    }),
+  ]);
+
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      console.error('[MessageDelivery] Post-delivery step failed:', result.reason);
+    }
+  }
 }
 
 async function ensureWorkerGroup(connection = redis): Promise<void> {
@@ -209,16 +216,18 @@ async function acknowledgeJob(connection: typeof redis, entryId: string): Promis
   }
 }
 
+/**
+ * Starts delivery for a committed message without making the sender wait.
+ *
+ * Delivery used to go through a Redis stream consumed by a single worker that
+ * handled one message at a time for all users, so messages queued behind each
+ * other under load. It now runs in-process and concurrently. The stream worker
+ * below is kept only to drain entries left over from older deployments.
+ */
 export async function enqueueRegularMessagePostCommitJob(job: RegularMessagePostCommitJob): Promise<void> {
-  try {
-    await redis.xadd(MESSAGE_POST_COMMIT_STREAM_KEY, '*', 'payload', JSON.stringify(job));
-  } 
-  catch (error) {
-    console.error('[MessageQueue] Failed to enqueue post-commit chat job, falling back to local processing:', error);
-    void processRegularMessagePostCommitJob(job).catch((fallbackError) => {
-      console.error('[MessageQueue] Fallback chat job processing failed:', fallbackError);
-    });
-  }
+  void processRegularMessagePostCommitJob(job).catch((error) => {
+    console.error('[MessageDelivery] Delivery failed:', error);
+  });
 }
 
 export function startRegularMessagePostCommitWorker(): void {
