@@ -140,17 +140,15 @@ function MessageItem({ msg, onReply, onEdit, onDelete, onReact, formatTime }: Me
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const emojiPickerRef = useRef<HTMLDivElement>(null);
   const isMyMessage = msg.is_my_message;
-  const [messageAge, setMessageAge] = useState(() => Date.now() - new Date(msg.created_at).getTime());
-  
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setMessageAge(Date.now() - new Date(msg.created_at).getTime());
-    }, 1000); // update every second, or adjust as needed
-
-    return () => clearInterval(interval);
-  }, [msg.created_at]);
-
-  const canDeleteForEveryone = isMyMessage && messageAge <= 48 * 60 * 60 * 1000;
+  // Checked when the delete dialog opens instead of a per-message 1s timer,
+  // which re-rendered every visible message every second.
+  const [canDeleteForEveryone, setCanDeleteForEveryone] = useState(false);
+  const openDeleteDialog = () => {
+    setCanDeleteForEveryone(
+      Boolean(isMyMessage) && Date.now() - new Date(msg.created_at).getTime() <= 48 * 60 * 60 * 1000
+    );
+    setShowDeleteDialog(true);
+  };
   const handleEditSubmit = () => {
     if (editContent.trim() && editContent !== msg.encrypted_content) {
       onEdit?.(msg.message_id, editContent);
@@ -233,7 +231,7 @@ function MessageItem({ msg, onReply, onEdit, onDelete, onReact, formatTime }: Me
           {isMyMessage && (
             <div className="relative group">
               <button
-                onClick={() => setShowDeleteDialog(true)}
+                onClick={openDeleteDialog}
                 className="w-7 h-7 rounded-full bg-white/60 flex items-center justify-center hover:scale-110 active:scale-95 transition-transform"
               >
                 <span className="material-symbols-outlined text-[14px] text-red-500">delete</span>
@@ -729,14 +727,14 @@ export default function ChatPage() {
           return next;
         }
 
-        // If this is my message, remove any optimistic temp messages first
-        let filtered = prev;
-        if (processedMessage.is_my_message) {
-          filtered = prev.filter((msg) => !msg.message_id?.startsWith('temp-'));
+        // Echo of my own message while an optimistic copy is still pending:
+        // the send response swaps the temp entry for the real one.
+        if (processedMessage.is_my_message && prev.some((msg) => msg.message_id?.startsWith('temp-'))) {
+          return prev;
         }
 
         // Add the new message
-        return [...filtered, processedMessage];
+        return [...prev, processedMessage];
       });
     };
 
@@ -848,11 +846,59 @@ export default function ChatPage() {
 
   const handleSendMessage = useCallback(async () => {
     const content = messageInput.trim();
-    // Allow sending if there's either text content OR a selected image
-    if ((!content && !selectedImage) || !selectedConversation || sending || isBlocked) return;
+    const isImageMessage = Boolean(selectedImage);
+    // Allow sending if there's either text content OR a selected image.
+    // Text sends do not wait for the previous one; images still do (upload).
+    if ((!content && !selectedImage) || !selectedConversation || (isImageMessage && sending) || isBlocked) return;
+
+    const conversationIdForSend = selectedConversation.conversation_id;
+    const replyTarget = replyingTo;
+    const clientMessageId =
+      typeof crypto !== 'undefined' && 'randomUUID' in crypto
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const tempId = `temp-${clientMessageId}`;
+    const buildParent = () =>
+      replyTarget
+        ? {
+            message_id: replyTarget.message_id,
+            encrypted_content: replyTarget.encrypted_content,
+            content_iv: replyTarget.content_iv || '',
+            content_auth_tag: replyTarget.content_auth_tag || '',
+            sender: replyTarget.sender,
+          }
+        : undefined;
+
+    // OPTIMISTIC UI: show text messages immediately, before any network call.
+    if (!isImageMessage) {
+      const optimisticMessage: Message = {
+        message_id: tempId,
+        conversation_id: conversationIdForSend,
+        sender_id: 'me',
+        sender_name: 'You',
+        sender_gender: '',
+        encrypted_content: content,
+        content_iv: '',
+        content_auth_tag: '',
+        message_type: 'text',
+        created_at: new Date(),
+        updated_at: new Date(),
+        is_anonymous: isAnonymous,
+        is_my_message: true,
+        is_edited: false,
+        is_deleted: false,
+        parent_message: buildParent(),
+      };
+      setMessages((prev) => [...prev, optimisticMessage]);
+      setMessageInput('');
+      setReplyingTo(null);
+      requestAnimationFrame(() => {
+        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      });
+    }
 
     try {
-      setSending(true);
+      if (isImageMessage) setSending(true);
 
       let mediaUrl = '';
       let mediaSize = 0;
@@ -899,82 +945,74 @@ export default function ChatPage() {
           contentAuthTag = authTag;
         } catch (err) {
           console.error('[E2EE] Encryption failed:', err);
+          setMessages((prev) => prev.filter((msg) => msg.message_id !== tempId));
+          if (!isImageMessage) setMessageInput((current) => current || content);
           setSending(false);
           return;
         }
       }
 
       const messageData = {
-        conversationId: selectedConversation.conversation_id,
+        conversationId: conversationIdForSend,
         encryptedContent: finalContent,
         contentIv,
         contentAuthTag,
-        messageType: selectedImage ? 'image' : 'text',
+        messageType: isImageMessage ? 'image' : 'text',
         ...(mediaUrl && {
           mediaUrl,
           mediaSize,
           mediaMimeType,
         }),
         keyId: keyId || undefined,
-        ...(replyingTo && { parentMessageId: replyingTo.message_id })
+        clientMessageId,
+        ...(replyTarget && { parentMessageId: replyTarget.message_id })
       };
 
-      if (isAnonymous) {
-        await anonymousChatService.sendAnonymousMessage(messageData);
+      const sent: Message | undefined = isAnonymous
+        ? await anonymousChatService.sendAnonymousMessage(messageData)
+        : (await chatService.sendMessage(messageData))?.data;
+
+      if (isImageMessage) {
+        setSelectedImage(null);
+        setReplyingTo(null);
+        if (fileInputRef.current) {
+          fileInputRef.current.value = '';
+        }
+      }
+
+      if (sent?.message_id) {
+        // Swap the temp entry for the stored message; we already know the
+        // plaintext, so nothing needs decrypting.
+        const confirmed: Message = {
+          ...sent,
+          encrypted_content: content || 'Image',
+          is_my_message: true,
+          parent_message: buildParent(),
+        };
+        setMessages((prev) => {
+          const withoutTemp = prev.filter((msg) => msg.message_id !== tempId);
+          if (withoutTemp.some((msg) => msg.message_id === confirmed.message_id)) return withoutTemp;
+          return [...withoutTemp, confirmed];
+        });
+        if (isImageMessage) {
+          requestAnimationFrame(() => {
+            messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+          });
+        }
       } else {
-        await chatService.sendMessage(messageData);
+        setMessages((prev) => prev.filter((msg) => msg.message_id !== tempId));
       }
-
-      setMessageInput('');
-      setSelectedImage(null);
-      setReplyingTo(null);
-      if (fileInputRef.current) {
-        fileInputRef.current.value = '';
-      }
-
-      // OPTIMISTIC UI: Add message immediately to UI without waiting for server
-      // Use the original content (not encrypted) for display
-      const tempId = `temp-${Date.now()}`;
-      const optimisticMessage: Message = {
-        message_id: tempId,
-        conversation_id: selectedConversation.conversation_id,
-        sender_id: 'me',
-        sender_name: 'You',
-        sender_gender: '',
-        encrypted_content: content, // Show original text while sending
-        content_iv: '',
-        content_auth_tag: '',
-        message_type: selectedImage ? 'image' : 'text',
-        created_at: new Date(),
-        updated_at: new Date(),
-        is_anonymous: isAnonymous,
-        is_my_message: true,
-        is_edited: false,
-        is_deleted: false,
-        parent_message: replyingTo ? {
-          message_id: replyingTo.message_id,
-          encrypted_content: replyingTo.encrypted_content,
-          content_iv: replyingTo.content_iv || '',
-          content_auth_tag: replyingTo.content_auth_tag || '',
-          sender: replyingTo.sender,
-        } : undefined,
-      };
-
-      // Add to UI immediately
-      setMessages((prev) => [...prev, optimisticMessage]);
-
-      // Scroll to bottom immediately
-      setTimeout(() => {
-        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-      }, 50);
 
       // Refresh conversations list in background (don't block)
       fetchConversations().catch(() => {});
-
-      // Note: We don't call loadMessages() - Socket.IO will add the real message
-      // and replace the optimistic one when it arrives
     } catch (error) {
       console.error('Failed to send message:', error);
+      // Roll back the optimistic message and give the text back.
+      setMessages((prev) => prev.filter((msg) => msg.message_id !== tempId));
+      if (!isImageMessage) {
+        setMessageInput((current) => current || content);
+        if (replyTarget) setReplyingTo(replyTarget);
+      }
     } finally {
       setSending(false);
     }
