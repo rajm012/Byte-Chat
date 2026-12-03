@@ -62,6 +62,7 @@ export const chatService = {
     thumbnailUrl?: string;
     keyId?: string;
     parentMessageId?: string;
+    clientMessageId?: string;
   }) {
     const response = await api.post(`${CHAT_PREFIX}/send`, data);
     clearInFlightGetRequestDedupe(CHAT_GET_DEDUPE_NAMESPACE);

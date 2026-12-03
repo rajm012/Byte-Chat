@@ -17,6 +17,14 @@ export async function removeOnlineUser(userId: string) {
 }
 
 /**
+ * Clears the online set. Used on startup in single-instance mode so users
+ * from a previous process are not reported online forever.
+ */
+export async function clearOnlineUsers() {
+    await redis.del(ONLINE_USERS_KEY);
+}
+
+/**
  * Checks if a user is currently online globally.
  */
 export async function isUserOnline(userId: string): Promise<boolean> {

@@ -29,15 +29,14 @@ const nextConfig: NextConfig = {
   // Enable compression
   compress: true,
 
+  // Strip console.log/debug from production bundles (keep warnings and errors)
+  compiler: {
+    removeConsole: process.env.NODE_ENV === 'production' ? { exclude: ['error', 'warn'] } : false,
+  },
+
   // Output standalone for better server performance
   output: 'standalone',
 
-  // Allow Cloudflare tunnel origins for the dev server
-  allowedDevOrigins: [
-    'localhost:3000',
-    'loved-marking-procedure-sale.trycloudflare.com',
-    'shelter-key-pix-officer.trycloudflare.com',
-  ],
 };
 
 export default nextConfig;

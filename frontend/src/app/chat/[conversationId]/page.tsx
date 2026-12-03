@@ -374,30 +374,41 @@ export default function ChatWindowPage() {
     }
   }, [conversationId, router, toast, fetchAndDecryptConversationKey, decryptMessages, dedupeMessagesById]);
 
+  // Always call the latest fetchMessages without making effects depend on it.
+  const fetchMessagesLatestRef = useRef(fetchMessages);
   useEffect(() => {
-    if (conversationId) {
-      fetchMessages();
+    fetchMessagesLatestRef.current = fetchMessages;
+  }, [fetchMessages]);
 
-      // Set loading timeout (10 seconds)
-      const timeoutId = setTimeout(() => {
-        if (loading) {
-          setLoadingTimeout(true);
-        }
-      }, 10000);
+  // Load messages once per conversation. This used to also re-run whenever
+  // `loading` or the socket connection state changed, reloading and
+  // re-decrypting the whole chat each time.
+  useEffect(() => {
+    if (!conversationId) return;
+    fetchMessagesLatestRef.current();
+  }, [conversationId]);
 
-      // Join conversation room via socket
-      if (isConnected) {
-        joinConversation(conversationId);
-      }
+  // Show the "taking too long" state if loading lasts more than 10 seconds.
+  useEffect(() => {
+    if (!loading) return;
+    const timeoutId = setTimeout(() => setLoadingTimeout(true), 10000);
+    return () => clearTimeout(timeoutId);
+  }, [loading]);
 
-      return () => {
-        clearTimeout(timeoutId);
-        if (isConnected) {
-          leaveConversation(conversationId);
-        }
-      };
+  // Join the socket room while connected. After a reconnect to the same
+  // conversation, refetch once to catch up on anything missed meanwhile.
+  const joinedConversationRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!conversationId || !isConnected) return;
+    joinConversation(conversationId);
+    if (joinedConversationRef.current === conversationId) {
+      fetchMessagesLatestRef.current();
     }
-  }, [conversationId, fetchMessages, joinConversation, isConnected, leaveConversation, loading]);
+    joinedConversationRef.current = conversationId;
+    return () => {
+      leaveConversation(conversationId);
+    };
+  }, [conversationId, isConnected, joinConversation, leaveConversation]);
 
   useEffect(() => {
     const query = searchQuery.trim();
@@ -497,14 +508,64 @@ export default function ChatWindowPage() {
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if ((!newMessage.trim() && !selectedImage) || sending || isBlocked) return;
+    const isImageMessage = Boolean(selectedImage);
+    // Text messages no longer block on the previous send: they show up
+    // instantly and are reconciled when the server answers.
+    if ((!newMessage.trim() && !selectedImage) || (isImageMessage && sending) || isBlocked) return;
 
     // Send typing stopped event
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
     sendTyping(conversationId, 'conversation', false);
 
+    const plainText = newMessage.trim();
+    const replyTarget = replyingTo;
+    const clientMessageId =
+      typeof crypto !== 'undefined' && 'randomUUID' in crypto
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const tempId = `temp-${clientMessageId}`;
+
+    // Optimistic UI for text: show the message and clear the input right away.
+    if (!isImageMessage) {
+      const userStr = localStorage.getItem('user');
+      const myUserId: string = userStr ? JSON.parse(userStr).user_id : 'me';
+      const now = new Date();
+      const optimisticMessage: Message = {
+        message_id: tempId,
+        conversation_id: conversationId,
+        sender_id: myUserId,
+        sender_name: 'You',
+        sender_gender: '',
+        message_type: 'text',
+        encrypted_content: plainText,
+        content_iv: '',
+        content_auth_tag: '',
+        is_anonymous: isAnonymous,
+        is_my_message: true,
+        is_edited: false,
+        is_deleted: false,
+        created_at: now,
+        updated_at: now,
+        ...(replyTarget && {
+          parent_message_id: replyTarget.message_id,
+          parent_message: {
+            message_id: replyTarget.message_id,
+            encrypted_content: replyTarget.encrypted_content,
+            content_iv: replyTarget.content_iv || '',
+            content_auth_tag: replyTarget.content_auth_tag || '',
+            sender: replyTarget.sender ? { name: replyTarget.sender.name } : undefined,
+          },
+        }),
+      } as Message;
+
+      setMessages((prev) => [...prev, optimisticMessage]);
+      setNewMessage('');
+      setReplyingTo(null);
+      requestAnimationFrame(scrollToBottom);
+    }
+
     try {
-      setSending(true);
+      if (isImageMessage) setSending(true);
 
       let mediaUrl = '';
       let mediaSize = 0;
@@ -543,7 +604,7 @@ export default function ChatWindowPage() {
         }
       }
 
-      let finalContent = newMessage.trim() || 'Image';
+      let finalContent = plainText || 'Image';
       let contentIv = 'dummy_iv';
       let contentAuthTag = 'dummy_tag';
 
@@ -558,6 +619,8 @@ export default function ChatWindowPage() {
         catch (err) {
           console.error('[E2EE] Encryption failed:', err);
           toast.error('Failed to encrypt message securely');
+          setMessages((prev) => prev.filter((m) => m.message_id !== tempId));
+          if (!isImageMessage) setNewMessage(plainText);
           setSending(false);
           return;
         }
@@ -568,37 +631,70 @@ export default function ChatWindowPage() {
         encryptedContent: finalContent,
         contentIv,
         contentAuthTag,
-        messageType: selectedImage ? 'image' : 'text',
+        messageType: isImageMessage ? 'image' : 'text',
         ...(mediaUrl && {
           mediaUrl,
           mediaSize,
           mediaMimeType,
         }),
-        ...(replyingTo && {
-          parentMessageId: replyingTo.message_id,
+        ...(replyTarget && {
+          parentMessageId: replyTarget.message_id,
         }),
-        keyId: keyId || undefined
+        keyId: keyId || undefined,
+        clientMessageId,
       };
 
       // Use the correct service based on conversation type
-      if (isAnonymous) {
-        await anonymousChatService.sendAnonymousMessage(messageData);
-      } else {
-        await chatService.sendMessage(messageData);
+      const sent: Message | undefined = isAnonymous
+        ? await anonymousChatService.sendAnonymousMessage(messageData)
+        : (await chatService.sendMessage(messageData))?.data;
+
+      if (isImageMessage) {
+        setSelectedImage(null);
+        setImagePreview(null);
+        setReplyingTo(null);
+        if (fileInputRef.current) {
+          fileInputRef.current.value = '';
+        }
       }
 
-      // Clear states AFTER successful send
-      setNewMessage('');
-      setSelectedImage(null);
-      setImagePreview(null);
-      setReplyingTo(null);
-      if (fileInputRef.current) {
-        fileInputRef.current.value = '';
+      if (sent?.message_id) {
+        // We already know the plaintext, so no decryption round needed.
+        const confirmed: Message = {
+          ...sent,
+          encrypted_content: plainText || 'Image',
+          is_my_message: true,
+          ...(replyTarget && {
+            parent_message: {
+              message_id: replyTarget.message_id,
+              encrypted_content: replyTarget.encrypted_content,
+              content_iv: replyTarget.content_iv || '',
+              content_auth_tag: replyTarget.content_auth_tag || '',
+              sender: replyTarget.sender ? { name: replyTarget.sender.name } : undefined,
+            },
+          }),
+        };
+        setMessages((prev) => {
+          const withoutTemp = prev.filter((m) => m.message_id !== tempId);
+          // The socket echo may have arrived first.
+          if (withoutTemp.some((m) => m.message_id === confirmed.message_id)) return withoutTemp;
+          return [...withoutTemp, confirmed];
+        });
+        if (isImageMessage) requestAnimationFrame(scrollToBottom);
+      } else {
+        // Unexpected response shape: fall back to a refresh.
+        setMessages((prev) => prev.filter((m) => m.message_id !== tempId));
+        fetchMessages();
       }
-      fetchMessages(); // Refresh messages
     }
     catch (error: unknown) {
       console.error('[ERROR] Failed to send message:', error);
+      // Roll back the optimistic message and give the text back to the user.
+      setMessages((prev) => prev.filter((m) => m.message_id !== tempId));
+      if (!isImageMessage) {
+        setNewMessage((current) => current || plainText);
+        if (replyTarget) setReplyingTo(replyTarget);
+      }
       let errorMessage = 'Failed to send message';
       let status: number | undefined;
 
@@ -907,6 +1003,11 @@ export default function ChatWindowPage() {
       setMessages((prev) => {
         const existingIndex = prev.findIndex((msg) => msg.message_id === processedMessage.message_id);
         if (existingIndex === -1) {
+          // Echo of my own message while its optimistic copy is still pending:
+          // the send response will swap the temp entry for the real one.
+          if (processedMessage.is_my_message && prev.some((msg) => msg.message_id.startsWith('temp-'))) {
+            return prev;
+          }
           return [...prev, processedMessage];
         }
 

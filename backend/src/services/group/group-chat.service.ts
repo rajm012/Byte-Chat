@@ -2,7 +2,7 @@ import type { Request, Response } from 'express';
 import { pool } from '../../lib/db.js';
 import { ApiError } from '../../utils/error.util.js';
 import { io } from '../../index.js';
-import { isUserOnline } from '../../socket/index.js';
+import { getOnlineUserIds } from '../../socket/index.js';
 import { uploadToCloudinary } from '../../utils/cloudinary.util.js';
 import { cacheMessage } from '../messageCache.service.js';
 import { queueOfflineMessage } from '../offlineMessage.service.js';
@@ -284,28 +284,52 @@ export const sendGroupMessage = async (req: Request, res: Response) => {
   }
 
   const groupMessage = result.rows[0];
-  await cacheMessage(groupId as string, groupMessage);
 
-  const members = await pool.query(
-    'SELECT user_id FROM group_members WHERE group_id = $1 AND user_id != $2',
-    [groupId, userId]
-  );
-
-  for (const member of members.rows) {
-    const memberId = member.user_id;
-    await incrementUnread(memberId, groupId as string);
-
-    const online = await isUserOnline(memberId);
-    if (!online) {
-      await queueOfflineMessage(memberId, groupMessage, `${dedupeToken}:${memberId}`);
-    }
-  }
-
+  // Reply to the sender first. Per-member bookkeeping used to run one member
+  // at a time before the response, so large groups made every send slow.
   res.json({
     success: true,
-    data: result.rows[0]
+    data: groupMessage
+  });
+
+  void fanOutGroupMessage(String(groupId), String(userId), groupMessage, dedupeToken).catch((error) => {
+    console.error('[GroupChat] Post-send fan-out failed:', error);
   });
 };
+
+async function fanOutGroupMessage(
+  groupId: string,
+  senderId: string,
+  groupMessage: Record<string, unknown>,
+  dedupeToken: string,
+): Promise<void> {
+  const [, members] = await Promise.all([
+    cacheMessage(groupId, groupMessage),
+    pool.query<{ user_id: string }>(
+      'SELECT user_id FROM group_members WHERE group_id = $1 AND user_id != $2',
+      [groupId, senderId]
+    ),
+  ]);
+
+  const memberIds = members.rows.map((row) => String(row.user_id));
+  const online = await getOnlineUserIds(memberIds);
+
+  // Issued concurrently, so ioredis sends them over one connection without
+  // waiting for each reply in turn.
+  const results = await Promise.allSettled(
+    memberIds.flatMap((memberId) => [
+      incrementUnread(memberId, groupId),
+      online.has(memberId)
+        ? Promise.resolve()
+        : queueOfflineMessage(memberId, groupMessage, `${dedupeToken}:${memberId}`),
+    ])
+  );
+
+  const failed = results.filter((r) => r.status === 'rejected').length;
+  if (failed > 0) {
+    console.error(`[GroupChat] ${failed} fan-out step(s) failed for group ${groupId}`);
+  }
+}
 
 export const uploadGroupChatImage = async (req: Request, res: Response) => {
   try {
@@ -421,9 +445,8 @@ export const getGroupOnlineCount = async (req: Request, res: Response) => {
     [groupId]
   );
 
-  const { isUserOnline } = await import('../presence.service.js');
-  const checks = await Promise.all(membersResult.rows.map(r => isUserOnline(r.user_id)));
-  const onlineCount = checks.filter(Boolean).length;
+  const online = await getOnlineUserIds(membersResult.rows.map((r) => String(r.user_id)));
+  const onlineCount = online.size;
 
   res.json({ success: true, data: { onlineCount, totalMembers: membersResult.rows.length } });
 };

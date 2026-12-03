@@ -1,148 +1,77 @@
-import { Server as SocketServer } from 'socket.io';
+import { Server as SocketServer, type Socket } from 'socket.io';
 import type { Server as HTTPServer } from 'http';
 import jwt from 'jsonwebtoken';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { config } from '../config/index.js';
+import { isAllowedOrigin } from '../config/cors.js';
 import { query } from '../lib/db.js';
 import { redis } from '../lib/redis.js';
 import { getSession } from '../services/session.service.js';
-import { storeWsAuth, getWsAuth, deleteWsAuth } from '../services/wsAuth.service.js';
-import { mapUserSocket, removeSocketMapping, getUserSockets } from '../services/socketRouting.service.js';
-import { addOnlineUser, removeOnlineUser } from '../services/presence.service.js';
-import { joinRoom, leaveRoom, removeSocketFromAllRooms, getRoomSockets } from '../services/room.service.js';
-import { clearTyping, setTyping } from '../services/typing.service.js';
+import { addOnlineUser, removeOnlineUser, clearOnlineUsers } from '../services/presence.service.js';
 import { getOfflineMessages } from '../services/offlineMessage.service.js';
 
-interface UserSocket {
-  userId: string;
-  socketId: string;
-}
+/**
+ * Socket layer.
+ *
+ * Built for a single backend instance: rooms live in Socket.IO's own in-memory
+ * adapter, so an emit is a local operation with no Redis round trip. Set
+ * SOCKET_REDIS_ADAPTER_ENABLED=true only when running several backend
+ * instances behind a load balancer.
+ */
 
 interface JwtPayload {
   userId: string;
   rollNo: string;
 }
 
-let _io: SocketServer | null = null; // module-level singleton
-let socketRedisAdapterConfigured = false;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+let _io: SocketServer | null = null;
+const multiNode = process.env.SOCKET_REDIS_ADAPTER_ENABLED === 'true';
 
 function configureSocketRedisAdapter(io: SocketServer) {
-  if (socketRedisAdapterConfigured) return;
-
-  const enabled = process.env.SOCKET_REDIS_ADAPTER_ENABLED !== 'false';
-  if (!enabled) {
-    console.warn('[Socket] Redis adapter disabled via SOCKET_REDIS_ADAPTER_ENABLED=false');
-    return;
-  }
-
+  if (!multiNode) return;
   try {
     const pubClient = redis.duplicate();
     const subClient = redis.duplicate();
-
-    pubClient.on('error', (err: unknown) => {
-      console.error('[Socket] Redis pub client error:', err);
-    });
-
-    subClient.on('error', (err: unknown) => {
-      console.error('[Socket] Redis sub client error:', err);
-    });
-
+    pubClient.on('error', (err: unknown) => console.error('[Socket] Redis pub client error:', err));
+    subClient.on('error', (err: unknown) => console.error('[Socket] Redis sub client error:', err));
     io.adapter(createAdapter(pubClient, subClient));
-    socketRedisAdapterConfigured = true;
-    console.log('[Socket] Redis adapter enabled for cross-server event sync');
+    console.log('[Socket] Redis adapter enabled (multi-instance mode)');
   } catch (error) {
     console.error('[Socket] Failed to enable Redis adapter, continuing without it:', error);
   }
 }
 
-type RoomEmitMetrics = {
-  trackedEmits: number;
-  trackedSocketDeliveries: number;
-  fallbackEmits: number;
-  fallbackFromEmptyRoom: number;
-  fallbackFromRedisError: number;
-};
-
-const roomEmitMetrics: RoomEmitMetrics = {
-  trackedEmits: 0,
-  trackedSocketDeliveries: 0,
-  fallbackEmits: 0,
-  fallbackFromEmptyRoom: 0,
-  fallbackFromRedisError: 0,
-};
-
-let metricsIntervalStarted = false;
-
-function maybeStartSocketMetricsLogger() {
-  if (metricsIntervalStarted) return;
-
-  const enabled = process.env.SOCKET_METRICS_ENABLED === 'true';
-  if (!enabled) return;
-
-  const everyMs = Number(process.env.SOCKET_METRICS_INTERVAL_MS || 60000);
-  const intervalMs = Number.isFinite(everyMs) && everyMs >= 5000 ? everyMs : 60000;
-
-  metricsIntervalStarted = true;
-
-  setInterval(() => {
-    console.log('[SocketMetrics]', {
-      trackedEmits: roomEmitMetrics.trackedEmits,
-      trackedSocketDeliveries: roomEmitMetrics.trackedSocketDeliveries,
-      fallbackEmits: roomEmitMetrics.fallbackEmits,
-      fallbackFromEmptyRoom: roomEmitMetrics.fallbackFromEmptyRoom,
-      fallbackFromRedisError: roomEmitMetrics.fallbackFromRedisError,
-    });
-  }, intervalMs);
+function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_RE.test(value);
 }
 
-function fallbackRoomEmit(roomName: string, event: string, data: any, excludeSocketId?: string) {
-  roomEmitMetrics.fallbackEmits += 1;
-  const target = excludeSocketId ? _io?.to(roomName).except(excludeSocketId) : _io?.to(roomName);
-  target?.emit(event, data);
+async function canAccessConversation(userId: string, conversationId: string): Promise<boolean> {
+  const result = await query(
+    `SELECT 1 FROM chat_conversations
+     WHERE conversation_id = $1 AND (user1_id = $2 OR user2_id = $2)
+     LIMIT 1`,
+    [conversationId, userId]
+  );
+  return (result.rowCount ?? 0) > 0;
 }
 
-async function emitToTrackedRoom(chatId: string, roomName: string, event: string, data: any, excludeSocketId?: string) {
-  const io = _io;
-  if (!io) return;
-
-  try {
-    const socketIds = await getRoomSockets(chatId);
-    if (socketIds.length > 0) {
-      roomEmitMetrics.trackedEmits += 1;
-      roomEmitMetrics.trackedSocketDeliveries += socketIds.length;
-      // Emit directly to socket IDs tracked in Redis room set.
-      for (const socketId of socketIds) {
-        if (socketId !== excludeSocketId) {
-          io.to(socketId).emit(event, data);
-        }
-      }
-      return;
-    }
-
-    roomEmitMetrics.fallbackFromEmptyRoom += 1;
-  } catch (err) {
-    roomEmitMetrics.fallbackFromRedisError += 1;
-    console.warn('[Socket] Redis room emit failed, falling back to Socket.IO room:', err);
-  }
-
-  // Fallback path for compatibility/safety.
-  fallbackRoomEmit(roomName, event, data, excludeSocketId);
+async function canAccessGroup(userId: string, groupId: string): Promise<boolean> {
+  const result = await query(
+    `SELECT 1 FROM group_members WHERE group_id = $1 AND user_id = $2 LIMIT 1`,
+    [groupId, userId]
+  );
+  return (result.rowCount ?? 0) > 0;
 }
 
 async function getPresenceTargetIds(userId: string): Promise<{ conversationIds: string[]; groupIds: string[] }> {
   const [conversationResult, groupResult] = await Promise.all([
     query(
-      `SELECT conversation_id
-       FROM chat_conversations
-       WHERE user1_id = $1 OR user2_id = $1`,
+      `SELECT conversation_id FROM chat_conversations WHERE user1_id = $1 OR user2_id = $1`,
       [userId]
     ),
-    query(
-      `SELECT group_id
-       FROM group_members
-       WHERE user_id = $1`,
-      [userId]
-    ),
+    query(`SELECT group_id FROM group_members WHERE user_id = $1`, [userId]),
   ]);
 
   return {
@@ -151,18 +80,109 @@ async function getPresenceTargetIds(userId: string): Promise<{ conversationIds: 
   };
 }
 
-export function initializeSocket(httpServer: HTTPServer) {
-  maybeStartSocketMetricsLogger();
-  const allowedOrigins = [
-    'http://localhost:3000',
-    'https://localhost:3000',
-    config.cors.frontendUrl
-  ];
+async function broadcastPresence(userId: string, event: 'user-online' | 'user-offline') {
+  const io = _io;
+  if (!io) return;
+  try {
+    const { conversationIds, groupIds } = await getPresenceTargetIds(userId);
+    const rooms = [
+      ...conversationIds.map((id) => `conversation:${id}`),
+      ...groupIds.map((id) => `group:${id}`),
+    ];
+    if (rooms.length > 0) {
+      io.to(rooms).emit(event, { userId });
+    }
+  } catch (e) {
+    console.error(`[Socket] Failed to broadcast ${event}:`, e);
+  }
+}
 
+function localSocketCount(userId: string): number {
+  return _io?.sockets.adapter.rooms.get(`user:${userId}`)?.size ?? 0;
+}
+
+function registerChatHandlers(socket: Socket, userId: string) {
+  socket.on('join-conversation', async (conversationId: unknown) => {
+    if (!isUuid(conversationId)) return;
+    try {
+      if (await canAccessConversation(userId, conversationId)) {
+        socket.join(`conversation:${conversationId}`);
+      } else {
+        socket.emit('error', 'Not a participant of this conversation');
+      }
+    } catch (e) {
+      console.error('[Socket] join-conversation failed:', e);
+    }
+  });
+
+  socket.on('leave-conversation', (conversationId: unknown) => {
+    if (typeof conversationId === 'string') socket.leave(`conversation:${conversationId}`);
+  });
+
+  socket.on('join-group', async (groupId: unknown) => {
+    if (!isUuid(groupId)) return;
+    try {
+      if (await canAccessGroup(userId, groupId)) {
+        socket.join(`group:${groupId}`);
+      } else {
+        socket.emit('error', 'Not a member of this group');
+      }
+    } catch (e) {
+      console.error('[Socket] join-group failed:', e);
+    }
+  });
+
+  socket.on('leave-group', (groupId: unknown) => {
+    if (typeof groupId === 'string') socket.leave(`group:${groupId}`);
+  });
+
+  socket.on('poll-vote', (payload: { groupId?: string; pollId?: string; vote?: boolean }) => {
+    const groupRoom = `group:${payload?.groupId}`;
+    if (!socket.rooms.has(groupRoom)) return;
+    socket.to(groupRoom).emit('poll-vote-cast', {
+      pollId: payload.pollId,
+      userId,
+      vote: payload.vote,
+    });
+  });
+
+  socket.on('typing', (payload: unknown) => {
+    let chatId = '';
+    let chatType: 'conversation' | 'group' = 'conversation';
+    let isTyping = true;
+
+    if (typeof payload === 'string') {
+      chatId = payload;
+    } else if (payload && typeof payload === 'object') {
+      const p = payload as Record<string, unknown>;
+      chatId = String(p.chatId || p.conversationId || p.groupId || '');
+      chatType = p.chatType === 'group' || p.groupId ? 'group' : 'conversation';
+      isTyping = p.isTyping !== undefined ? Boolean(p.isTyping) : true;
+    }
+
+    const roomName = `${chatType}:${chatId}`;
+    // Only sockets that were allowed into the room may broadcast to it.
+    if (!chatId || !socket.rooms.has(roomName)) return;
+
+    socket.to(roomName).emit('user-typing', { chatId, userId, isTyping });
+  });
+
+  socket.on('message-read', (payload: { conversationId?: string; messageId?: string }) => {
+    const roomName = `conversation:${payload?.conversationId}`;
+    if (!socket.rooms.has(roomName)) return;
+    socket.to(roomName).emit('message-status-updated', {
+      messageId: payload.messageId,
+      status: 'read',
+      userId,
+    });
+  });
+}
+
+export function initializeSocket(httpServer: HTTPServer) {
   const io = new SocketServer(httpServer, {
     cors: {
       origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-        if (!origin || allowedOrigins.includes(origin) || origin.endsWith('.trycloudflare.com')) {
+        if (!origin || isAllowedOrigin(origin)) {
           callback(null, true);
         } else {
           callback(new Error('Not allowed by CORS'));
@@ -170,11 +190,24 @@ export function initializeSocket(httpServer: HTTPServer) {
       },
       credentials: true,
     },
+    // Notice dead mobile connections sooner than the 25s + 20s default.
+    pingInterval: 20000,
+    pingTimeout: 15000,
+    // After a short network blip, restore rooms and replay missed events.
+    connectionStateRecovery: {
+      maxDisconnectionDuration: 2 * 60 * 1000,
+      skipMiddlewares: true,
+    },
   });
 
   configureSocketRedisAdapter(io);
 
-  // Authentication middleware
+  // Single-instance mode: the Redis online set mirrors live sockets, so
+  // entries left over from a previous process must not survive a restart.
+  if (!multiNode) {
+    void clearOnlineUsers().catch((e) => console.error('[Socket] Failed to reset presence set:', e));
+  }
+
   io.use(async (socket, next) => {
     try {
       const cookieHeader = socket.handshake.headers.cookie;
@@ -183,208 +216,73 @@ export function initializeSocket(httpServer: HTTPServer) {
         .map((part) => part.trim())
         .find((part) => part.startsWith('accessToken='))
         ?.slice('accessToken='.length);
-      const token = socket.handshake.auth.token || socket.handshake.headers.authorization?.split(' ')[1] || accessTokenCookie;
+      const token =
+        socket.handshake.auth.token ||
+        socket.handshake.headers.authorization?.split(' ')[1] ||
+        accessTokenCookie;
       const sessionId = socket.handshake.auth.sessionId || socket.handshake.headers['x-session-id'];
 
-      // 1. Try Session ID (Redis)
       if (sessionId) {
         const session = await getSession(sessionId);
         if (session && session.userId) {
           socket.data.userId = session.userId;
           socket.data.sessionId = sessionId;
-
-          // Store temporary WebSocket auth in Redis
-          await storeWsAuth(socket.id, {
-            userId: session.userId,
-            sessionId: sessionId,
-            authenticatedAt: Date.now()
-          });
           return next();
         }
       }
 
-      // 2. Fallback to JWT
       if (token) {
         const decoded = jwt.verify(token, config.jwt.accessSecret) as JwtPayload;
         socket.data.userId = decoded.userId;
-
-        // Even for JWT, we store temporary auth to keep the pattern consistent
-        await storeWsAuth(socket.id, {
-          userId: decoded.userId,
-          authenticatedAt: Date.now()
-        });
         return next();
       }
 
       return next(new Error('Authentication error: No valid session or token provided'));
     } catch (error: any) {
-      console.error('Socket authentication error:', error.message);
-      if (error.name === 'TokenExpiredError') {
+      if (error?.name === 'TokenExpiredError') {
         return next(new Error('Token expired'));
       }
       return next(new Error('Invalid authentication'));
     }
   });
 
-  io.on('connection', async (socket) => {
-    const userId = socket.data.userId;
-    // console.log(`User ${userId} connected with socket ${socket.id}`);
+  io.on('connection', (socket) => {
+    const userId: string = socket.data.userId;
 
-    // Track user's socket connections in Redis and add global online presence
-    await mapUserSocket(userId, socket.id);
-    await addOnlineUser(userId);
-
-    try {
-      const { conversationIds, groupIds } = await getPresenceTargetIds(userId);
-
-      // Emit user-online only to relevant rooms
-      for (const convId of conversationIds) {
-        void emitToTrackedRoom(convId, `conversation:${convId}`, 'user-online', { userId });
-      }
-      for (const groupId of groupIds) {
-        void emitToTrackedRoom(groupId, `group:${groupId}`, 'user-online', { userId });
-      }
-    } catch (e) {
-      console.error('[Socket] Failed to fetch presence targets for online emit:', e);
-    }
-
-    // Deliver offline messages
-    const offlineMessages = await getOfflineMessages(userId);
-    if (offlineMessages.length > 0) {
-      //   console.log(`📡 Delivering ${offlineMessages.length} offline messages to ${userId}`);
-      offlineMessages.forEach((msg) => {
-        socket.emit('offline-messages', msg);
-      });
-    }
-
-    // Join user's personal room
+    // Register handlers synchronously FIRST. Socket.IO drops events that
+    // arrive before a handler exists, so any await before this point used to
+    // lose the client's initial join-conversation / join-group.
     socket.join(`user:${userId}`);
+    registerChatHandlers(socket, userId);
 
-    // Handle joining conversation rooms
-    socket.on('join-conversation', async (conversationId: string) => {
-      socket.join(`conversation:${conversationId}`);
-      await joinRoom(conversationId, socket.id);
-      // console.log(`User ${userId} joined conversation ${conversationId}`);
+    socket.on('disconnect', () => {
+      // By now the socket has already left `user:<id>`.
+      if (localSocketCount(userId) > 0) return;
+      void removeOnlineUser(userId).catch(() => {});
+      void broadcastPresence(userId, 'user-offline');
     });
 
-    // Handle leaving conversation rooms
-    socket.on('leave-conversation', async (conversationId: string) => {
-      socket.leave(`conversation:${conversationId}`);
-      await leaveRoom(conversationId, socket.id);
-      // console.log(`User ${userId} left conversation ${conversationId}`);
-    });
+    // A recovered connection keeps its rooms and gets missed events replayed.
+    if (socket.recovered) return;
 
-    // Handle joining group rooms
-    socket.on('join-group', async (groupId: string) => {
-      socket.join(`group:${groupId}`);
-      await joinRoom(groupId, socket.id);
-      // console.log(`User ${userId} joined group ${groupId}`);
-    });
-
-    // Handle leaving group rooms
-    socket.on('leave-group', async (groupId: string) => {
-      socket.leave(`group:${groupId}`);
-      await leaveRoom(groupId, socket.id);
-      // console.log(`User ${userId} left group ${groupId}`);
-    });
-
-    // Handle poll vote in group (for real-time updates)
-    socket.on('poll-vote', ({ groupId, pollId, vote }: { groupId: string; pollId: string; vote: boolean }) => {
-      socket.to(`group:${groupId}`).emit('poll-vote-cast', {
-        pollId,
-        userId,
-        vote
-      });
-    });
-
-    // Handle typing indicator
-    socket.on('typing', async (payload) => {
-      let chatId = '';
-      let chatType: 'conversation' | 'group' = 'conversation';
-      let isUserTyping = true;
-      if (typeof payload === 'string') {
-        chatId = payload;
-      } else if (payload && typeof payload === 'object') {
-        chatId = payload.chatId || payload.conversationId || payload.groupId;
-        chatType = payload.chatType || (payload.groupId ? 'group' : 'conversation');
-        isUserTyping = payload.isTyping !== undefined ? payload.isTyping : true;
-      }
-
-      if (!chatId) return;
-
-      // Update Redis typing status
-      if (isUserTyping) {
-        await setTyping(chatId, userId);
-      } else {
-        await clearTyping(chatId, userId);
-      }
-
-      // Use canonical emit target per chat type
-      const roomName = `${chatType}:${chatId}`;
-      
-      // Broadcast to tracked sockets in Redis (cross-server) or fallback to local room.
-      // Note: We use the helper to ensure cross-node delivery via Redis if adapter is enabled.
-      void emitToTrackedRoom(chatId, roomName, 'user-typing', {
-        chatId,
-        userId,
-        isTyping: isUserTyping,
-      }, socket.id);
-    });
-
-    // Handle message read status
-    socket.on('message-read', async ({ conversationId, messageId }: { conversationId: string; messageId: string }) => {
-      const auth = await getWsAuth(socket.id);
-      if (!auth) return socket.emit('error', 'Unauthenticated socket');
-      socket.to(`conversation:${conversationId}`).emit('message-status-updated', {
-        messageId,
-        status: 'read',
-        userId,
-      });
-    });
-
-    // Chat Room Events
-    socket.on('join_chat', async (chatId) => {
-      await joinRoom(chatId, socket.id);
-      //   console.log(`Socket ${socket.id} joined chat room ${chatId}`);
-    });
-
-    socket.on('leave_chat', async (chatId) => {
-      await leaveRoom(chatId, socket.id);
-      //   console.log(`Socket ${socket.id} left chat room ${chatId}`);
-    });
-
-    // Handle disconnection
-    socket.on('disconnect', async () => {
-      // console.log(`User ${userId} disconnected from socket ${socket.id}`);
-      // Clean up Redis rooms and routing
-      await removeSocketFromAllRooms(socket.id);
-      await removeSocketMapping(socket.id);
-
-      // Check if user has any other active connections
-      const remainingSockets = await getUserSockets(userId);
-      if (remainingSockets.length === 0) {
-        // No more connections, remove from global online presence
-        await removeOnlineUser(userId);
-
-        try {
-          const { conversationIds, groupIds } = await getPresenceTargetIds(userId);
-
-          // Emit user-offline only to relevant rooms
-          for (const convId of conversationIds) {
-            void emitToTrackedRoom(convId, `conversation:${convId}`, 'user-offline', { userId });
-          }
-          for (const groupId of groupIds) {
-            void emitToTrackedRoom(groupId, `group:${groupId}`, 'user-offline', { userId });
-          }
-        } catch (e) {
-          console.error('[Socket] Failed to fetch presence targets for offline emit:', e);
+    void (async () => {
+      try {
+        const firstConnection = localSocketCount(userId) === 1;
+        await addOnlineUser(userId);
+        if (firstConnection) {
+          void broadcastPresence(userId, 'user-online');
         }
-      }
 
-      // Clean up Redis auth
-      await deleteWsAuth(socket.id);
-    });
+        const offlineMessages = await getOfflineMessages(userId);
+        for (const msg of offlineMessages) {
+          socket.emit('offline-messages', msg);
+        }
+      } catch (e) {
+        console.error('[Socket] Post-connect setup failed:', e);
+      }
+    })();
   });
+
   _io = io;
   return io;
 }
@@ -394,10 +292,8 @@ export function emitToUser(io: SocketServer | null, userId: string, event: strin
 export function emitToUser(userId: string, event: string, data: any): void;
 export function emitToUser(ioOrUserId: SocketServer | null | string, userIdOrEvent: string, eventOrData: string | any, data?: any): void {
   if (typeof ioOrUserId === 'string') {
-    // Called as emitToUser(userId, event, data)
     _io?.to(`user:${ioOrUserId}`).emit(userIdOrEvent, eventOrData);
   } else {
-    // Called as emitToUser(io, userId, event, data)
     (ioOrUserId || _io)?.to(`user:${userIdOrEvent}`).emit(eventOrData, data);
   }
 }
@@ -407,11 +303,9 @@ export function emitToConversation(io: SocketServer | null, conversationId: stri
 export function emitToConversation(conversationId: string, event: string, data: any): void;
 export function emitToConversation(ioOrConvId: SocketServer | null | string, convIdOrEvent: string, eventOrData: string | any, data?: any): void {
   if (typeof ioOrConvId === 'string') {
-    void emitToTrackedRoom(ioOrConvId, `conversation:${ioOrConvId}`, convIdOrEvent, eventOrData);
+    _io?.to(`conversation:${ioOrConvId}`).emit(convIdOrEvent, eventOrData);
   } else {
-    // Keep support for explicit io parameter while still using tracked room first.
-    _io = ioOrConvId || _io;
-    void emitToTrackedRoom(convIdOrEvent, `conversation:${convIdOrEvent}`, eventOrData, data);
+    (ioOrConvId || _io)?.to(`conversation:${convIdOrEvent}`).emit(eventOrData, data);
   }
 }
 
@@ -420,16 +314,31 @@ export function emitToGroup(io: SocketServer | null, groupId: string, event: str
 export function emitToGroup(groupId: string, event: string, data: any): void;
 export function emitToGroup(ioOrGroupId: SocketServer | null | string, groupIdOrEvent: string, eventOrData: string | any, data?: any): void {
   if (typeof ioOrGroupId === 'string') {
-    void emitToTrackedRoom(ioOrGroupId, `group:${ioOrGroupId}`, groupIdOrEvent, eventOrData);
+    _io?.to(`group:${ioOrGroupId}`).emit(groupIdOrEvent, eventOrData);
   } else {
-    // Keep support for explicit io parameter while still using tracked room first.
-    _io = ioOrGroupId || _io;
-    void emitToTrackedRoom(groupIdOrEvent, `group:${groupIdOrEvent}`, eventOrData, data);
+    (ioOrGroupId || _io)?.to(`group:${groupIdOrEvent}`).emit(eventOrData, data);
   }
 }
 
 // Check if user is online
 export async function isUserOnline(userId: string): Promise<boolean> {
-  const sockets = await getUserSockets(userId);
-  return sockets.length > 0;
+  if (!multiNode) {
+    return localSocketCount(userId) > 0;
+  }
+  const sockets = await _io?.in(`user:${userId}`).fetchSockets();
+  return (sockets?.length ?? 0) > 0;
+}
+
+/** Batch variant: the subset of userIds that currently have a live socket. */
+export async function getOnlineUserIds(userIds: string[]): Promise<Set<string>> {
+  const online = new Set<string>();
+  if (!multiNode) {
+    for (const id of userIds) {
+      if (localSocketCount(id) > 0) online.add(id);
+    }
+    return online;
+  }
+  const checks = await Promise.all(userIds.map(async (id) => [id, await isUserOnline(id)] as const));
+  for (const [id, isOnline] of checks) if (isOnline) online.add(id);
+  return online;
 }

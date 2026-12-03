@@ -1,6 +1,9 @@
 
 # Setup and Current Status Quo
 
+> **Deploying to a server?** Use Docker Compose: see [DEPLOY.md](DEPLOY.md).
+> For local development without Docker, follow the steps below.
+
 ## CLOUDINARY
 SETUP YOUR CLOUDINARY(for image storage) (we can skip it now): 
 

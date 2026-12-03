@@ -212,17 +212,36 @@ export default function GroupChatPage() {
     }
   }, [groupId]);
 
+  // Latest loaders, so the effects below can depend on groupId alone.
+  const loadersRef = useRef({ fetchMessages, fetchPolls, fetchGroup });
   useEffect(() => {
-    fetchPolls();
-    fetchGroup();
-    if (groupId) {
-      fetchMessages();
-      if (isConnected) joinGroup(groupId);
-      return () => {
-        if (isConnected) leaveGroup(groupId);
-      };
+    loadersRef.current = { fetchMessages, fetchPolls, fetchGroup };
+  }, [fetchMessages, fetchPolls, fetchGroup]);
+
+  // Load once per group. This used to re-run (messages, polls and group info)
+  // on every socket connect/disconnect.
+  useEffect(() => {
+    if (!groupId) return;
+    const { fetchMessages: loadMessages, fetchPolls: loadPolls, fetchGroup: loadGroup } = loadersRef.current;
+    loadPolls();
+    loadGroup();
+    loadMessages();
+  }, [groupId]);
+
+  // Join the socket room while connected; after a reconnect to the same
+  // group, refetch messages once to catch up.
+  const joinedGroupRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!groupId || !isConnected) return;
+    joinGroup(groupId);
+    if (joinedGroupRef.current === groupId) {
+      loadersRef.current.fetchMessages();
     }
-  }, [groupId, isConnected, fetchMessages, fetchPolls, fetchGroup, joinGroup, leaveGroup]);
+    joinedGroupRef.current = groupId;
+    return () => {
+      leaveGroup(groupId);
+    };
+  }, [groupId, isConnected, joinGroup, leaveGroup]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -347,13 +366,25 @@ export default function GroupChatPage() {
 
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    if ((!newMessage.trim() && !selectedImage) || sending) return;
+    const isImageMessage = Boolean(selectedImage);
+    // Text sends do not wait for the previous one; images still do (upload).
+    if ((!newMessage.trim() && !selectedImage) || (isImageMessage && sending)) return;
 
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
     sendTyping(groupId, 'group', false);
 
+    const plainText = newMessage.trim();
+    const replyTarget = replyingTo;
+
+    // Clear the composer immediately for text; the message itself arrives via
+    // the socket (the server emits it before replying). Restored on failure.
+    if (!isImageMessage) {
+      setNewMessage('');
+      setReplyingTo(null);
+    }
+
     try {
-      setSending(true);
+      if (isImageMessage) setSending(true);
 
       let mediaUrl = '';
       let mediaSize = 0;
@@ -377,7 +408,7 @@ export default function GroupChatPage() {
         }
       }
 
-      let encryptedContent = newMessage.trim() || (selectedImage ? 'Image' : '');
+      let encryptedContent = plainText || (isImageMessage ? 'Image' : '');
       let contentIv = '';
       let contentAuthTag = '';
 
@@ -390,6 +421,10 @@ export default function GroupChatPage() {
         } catch (err) {
           console.error('[E2EE] Encryption failed:', err);
           toast.error('Failed to encrypt message');
+          if (!isImageMessage) {
+            setNewMessage((current) => current || plainText);
+            if (replyTarget) setReplyingTo(replyTarget);
+          }
           setSending(false);
           return;
         }
@@ -399,20 +434,26 @@ export default function GroupChatPage() {
         encryptedContent,
         contentIv,
         contentAuthTag,
-        messageType: selectedImage ? 'image' : 'text',
+        messageType: isImageMessage ? 'image' : 'text',
         keyId: keyId || undefined,
         ...(mediaUrl && { mediaUrl, mediaSize, mediaMimeType }),
-        ...(replyingTo && { parentMessageId: replyingTo.message_id }),
+        ...(replyTarget && { parentMessageId: replyTarget.message_id }),
       });
 
-      setNewMessage('');
-      setSelectedImage(null);
-      setImagePreview(null);
-      setReplyingTo(null);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+      if (isImageMessage) {
+        setNewMessage('');
+        setSelectedImage(null);
+        setImagePreview(null);
+        setReplyingTo(null);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      }
     } catch (err) {
       toast.error('Failed to send message');
       console.error('Failed to send message:', err);
+      if (!isImageMessage) {
+        setNewMessage((current) => current || plainText);
+        if (replyTarget) setReplyingTo(replyTarget);
+      }
     } finally {
       setSending(false);
     }

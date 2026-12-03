@@ -7,9 +7,10 @@ import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { config } from './config/index.js';
+import { isAllowedOrigin } from './config/cors.js';
+import { getRateLimitKey } from './middleware/clientKey.js';
 import {getDbFailoverState, pool, startDbPoolMonitor} from './lib/db.js';
 import authRoutes from './routes/auth.routes.js';
-import testRoutes from './routes/test.routes.js';
 import profileRoutes from './routes/profile.routes.js';
 import anonymousRoutes from './routes/anonymous.routes.js';
 import settingsRoutes from './routes/settings.routes.js';
@@ -30,8 +31,10 @@ import { connectRedis } from './lib/redis.js';
 const app: Express = express();
 const httpServer = createServer(app);
 
-// Trust proxy for Cloudflare/Tunnels
-app.set('trust proxy', 1);
+// Number of reverse proxies in front of the app (e.g. 1 for nginx or the
+// Docker frontend proxy). Cloudflare's own address is handled separately via
+// TRUST_CF_CONNECTING_IP in middleware/clientKey.ts.
+app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS ?? 1));
 
 // Connect to Redis at server startup
 connectRedis();
@@ -62,17 +65,11 @@ app.use(compression({
 app.use(helmet());
 
 // CORS
-const allowedOrigins = [
-  'http://localhost:3000',
-  'https://localhost:3000',
-  config.cors.frontendUrl
-];
-
 app.use(cors({
   origin: (origin, callback) => {
     // allow requests with no origin (like mobile apps or curl requests)
     if (!origin) return callback(null, true);
-    if (allowedOrigins.includes(origin) || origin.endsWith('.trycloudflare.com')) {
+    if (isAllowedOrigin(origin)) {
       callback(null, true);
     } else {
       callback(new Error('Not allowed by CORS'));
@@ -81,11 +78,18 @@ app.use(cors({
   credentials: true
 }));
 
-// Global rate limiter (broad, but skips message endpoints)
+// Cookies are needed by the rate-limit key (access token cookie), so parse
+// them before the limiters.
+app.use(cookieParser());
+
+// Global rate limiter (broad, but skips message endpoints).
+// Keyed per signed-in user, falling back to IP, so students behind one
+// campus NAT address do not share a single budget.
 const globalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 500,
-  message: 'Too many requests from this IP, please try again later.',
+  max: (req) => (getRateLimitKey(req).startsWith('user:') ? 1500 : 600),
+  keyGenerator: (req) => getRateLimitKey(req),
+  message: 'Too many requests, please try again later.',
   standardHeaders: true,
   legacyHeaders: false,
   skip: (req) => {
@@ -98,7 +102,8 @@ app.use(globalLimiter);
 // Dedicated message endpoint limiter (stricter)
 const messageLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
-  max: 100, // 100 requests per minute per IP (increased from 30)
+  max: 100, // 100 requests per minute per user
+  keyGenerator: (req) => getRateLimitKey(req),
   message: 'Too many message requests, slow down.',
   standardHeaders: true,
   legacyHeaders: false,
@@ -107,14 +112,12 @@ const messageLimiter = rateLimit({
 // Body parsers
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
-app.use(cookieParser());
 
 // Routes
 import { rateLimiter } from './middleware/rateLimiter.js';
 app.use('/api', rateLimiter);
 
 app.use('/api/auth', authRoutes);
-app.use('/api/test', testRoutes);
 app.use('/api/profile', profileRoutes);
 app.use('/api/anonymous', anonymousRoutes);
 app.use('/api/settings', settingsRoutes);

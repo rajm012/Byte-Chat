@@ -46,6 +46,7 @@ export const sendAnonymousMessage = async (data: {
   thumbnailUrl?: string;
   keyId?: string;
   parentMessageId?: string;
+  clientMessageId?: string;
 }) => {
   const response = await api.post('/send', data);
   return response.data.data;
