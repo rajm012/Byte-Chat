@@ -9,9 +9,10 @@ import { redis } from '../lib/redis.js';
 import { verifyAccessToken, verifyRefreshToken, generateAccessToken, generateRefreshToken } from '../utils/jwt.util.js';
 import { hashPassword, verifyPassword } from '../utils/password.util.js';
 import { generateOTP, hashToken, generateRandomToken } from '../utils/otp.util.js';
-import { validateRollNumber, constructRollNumber, generateEmail, validatePassword, 
+import { validateRollNumber, constructRollNumber, generateEmail, validateEmail, validatePassword, 
   validateName, validateBranch, validate5DigitRoll} from '../utils/validation.util.js';
 import { sendOTPEmail } from '../utils/email.util.js';
+import { config } from '../config/index.js';
 
 // Services
 import {isTokenBlacklisted, blacklistToken, setUserTokenRevokeAfterNow,
@@ -496,68 +497,79 @@ export async function verifyOTP(req: Request, res: Response) {
 
 
 // LOGIN
+// Failed logins allowed per IP per hour, across all accounts. High enough for
+// a campus network behind one public IP, low enough to stop password spraying.
+const LOGIN_IP_MAX_FAILURES = 100;
+
 export async function login(req: Request, res: Response) {
   try {
-    const { rollNo, password } = req.body as LoginRequest;
-
-    // Login Protection: Check attempts
-    const hour = Math.floor(Date.now() / 3600000);
-    const ip = getClientIp(req) || 'unknown';
-    const attemptKey = `login_attempts:${ip}:${hour}`;
-
-    const attempts = await redis.incr(attemptKey);
-    if (attempts === 1) {
-      await redis.expire(attemptKey, 3600);
-    }
-
-    if (attempts > 5) {
-      return res.status(429).json({
-        success: false,
-        message: 'Too many login attempts. Please try again in an hour.'
-      });
-    }
+    const { rollNo: rawLogin, password } = req.body as LoginRequest;
 
     // Validate inputs
-    if (!rollNo || !password) {
+    if (!rawLogin || !password) {
       return res.status(400).json({
         success: false,
         message: 'Roll number and password are required'
       });
     }
 
-    // Check if input is email or roll number
-    const isEmail = rollNo.includes('@');
-    let query: string;
-    let params: any[];
+    // Accept either the roll number or the institute email (b12345@students.iitmandi.ac.in).
+    // There is no email column; the email is derived from the roll number.
+    const loginInput = String(rawLogin).trim();
+    const rollNo = loginInput.includes('@')
+      ? (validateEmail(loginInput) ? loginInput.split('@')[0]!.toUpperCase() : '')
+      : loginInput.toUpperCase();
 
-    if (isEmail) {
-      // Login with email
-      query = `SELECT u.user_id, u.roll_no, u.name, u.branch, u.gender, u.is_verified, u.is_active, u.password_hash,
-                      uek.encrypted_private_key
-               FROM users u
-               LEFT JOIN user_encryption_keys uek ON u.user_id = uek.user_id
-               WHERE LOWER(u.email) = LOWER($1)`;
-      params = [rollNo];
-    } else {
-      // Login with roll number
-      if (!validateRollNumber(rollNo)) {
-        return res.status(400).json({
-          success: false,
-          message: 'Invalid roll number format'
-        });
-      }
-      query = `SELECT u.user_id, u.roll_no, u.name, u.branch, u.gender, u.is_verified, u.is_active, u.password_hash,
-                      uek.encrypted_private_key
-               FROM users u
-               LEFT JOIN user_encryption_keys uek ON u.user_id = uek.user_id
-               WHERE UPPER(u.roll_no) = UPPER($1)`;
-      params = [rollNo];
+    if (!validateRollNumber(rollNo)) {
+      return res.status(400).json({
+        success: false,
+        message: loginInput.includes('@') ? 'Use your institute email or roll number' : 'Invalid roll number format'
+      });
     }
+
+    // Brute-force protection. Only FAILED attempts count, per account and per
+    // IP. (The old limit was 5 attempts of any kind per IP per hour, which
+    // locked out a whole campus network sharing one public IP.)
+    const ip = getClientIp(req) || 'unknown';
+    const accountFailKey = `login_fail:acct:${rollNo}`;
+    const ipFailKey = `login_fail:ip:${ip}`;
+    const accountLockSeconds = config.rateLimit.lockDurationMinutes * 60;
+    const [accountFailsRaw, ipFailsRaw] = await redis.mget(accountFailKey, ipFailKey);
+    if (Number(accountFailsRaw ?? 0) >= config.rateLimit.loginMaxAttempts) {
+      return res.status(429).json({
+        success: false,
+        message: `Too many failed attempts for this account. Try again in ${config.rateLimit.lockDurationMinutes} minutes or reset your password.`
+      });
+    }
+    if (Number(ipFailsRaw ?? 0) >= LOGIN_IP_MAX_FAILURES) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many failed login attempts from this network. Please try again later.'
+      });
+    }
+    const recordFailure = async () => {
+      try {
+        await redis.multi()
+          .incr(accountFailKey).expire(accountFailKey, accountLockSeconds, 'NX')
+          .incr(ipFailKey).expire(ipFailKey, 3600, 'NX')
+          .exec();
+      } catch {
+        // Fail open: Redis trouble must not block logins.
+      }
+    };
+
+    const query = `SELECT u.user_id, u.roll_no, u.name, u.branch, u.gender, u.is_verified, u.is_active, u.password_hash,
+                      uek.encrypted_private_key
+               FROM users u
+               LEFT JOIN user_encryption_keys uek ON u.user_id = uek.user_id
+               WHERE UPPER(u.roll_no) = $1`;
+    const params = [rollNo];
 
     // Find user
     const users = await pool.query(query, params);
 
     if (users.rows.length === 0) {
+      await recordFailure();
       return res.status(401).json({
         success: false,
         message: 'Invalid credentials'
@@ -576,9 +588,10 @@ export async function login(req: Request, res: Response) {
 
     // Verify password
     const isPasswordValid = await verifyPassword(user.password_hash, password);
-    const ipAddress = getClientIp(req) || 'unknown';
+    const ipAddress = ip;
 
     if (!isPasswordValid) {
+      await recordFailure();
       // Log failed login attempt
       try {
         await pool.query(
@@ -599,50 +612,38 @@ export async function login(req: Request, res: Response) {
       });
     }
 
-    // Update last_login
-    await pool.query(
-      'UPDATE users SET last_login = NOW() WHERE user_id = $1',
-      [user.user_id]
-    );
+    // Generate tokens
+    const accessToken = generateAccessToken(user.user_id, user.roll_no);
+    const refreshToken = generateRefreshToken(user.user_id, user.roll_no);
+    const refreshTokenHash = hashToken(refreshToken);
+    const sessionId = uuidv4();
 
-    // Log successful login
-    try {
-      await pool.query(
+    // These writes are independent, so they run together instead of one after
+    // another (5 sequential round trips before). The audit entry is best-effort.
+    await Promise.all([
+      pool.query('UPDATE users SET last_login = NOW() WHERE user_id = $1', [user.user_id]),
+      pool.query(
         `SELECT log_audit_event(
           $1::UUID, $2::VARCHAR, $3::VARCHAR, $1::UUID, NULL,
           jsonb_build_object('roll_no', $4::VARCHAR),
           $5::INET, $6::TEXT
         )`,
-        [user.user_id, 'login_success', 'user', rollNo, ipAddress || '0.0.0.0', req.get('user-agent') || 'unknown']
-      );
-    } catch (auditError) {
-      console.error('Audit log error:', auditError);
-    }
-
-    // Generate tokens
-    const accessToken = generateAccessToken(user.user_id, user.roll_no);
-    const refreshToken = generateRefreshToken(user.user_id, user.roll_no);
-    const refreshTokenHash = hashToken(refreshToken);
-
-    // Store refresh token in Redis
-    await storeRefreshToken(user.user_id, refreshTokenHash);
+        [user.user_id, 'login_success', 'user', user.roll_no, ipAddress || '0.0.0.0', req.get('user-agent') || 'unknown']
+      ).catch((auditError) => console.error('Audit log error:', auditError)),
+      storeRefreshToken(user.user_id, refreshTokenHash),
+      createSession(sessionId, {
+        userId: user.user_id,
+        rollNo: user.roll_no,
+        email: generateEmail(user.roll_no),
+        ipAddress: ip,
+        userAgent: req.get('user-agent') || 'unknown'
+      }),
+      redis.del(accountFailKey).catch(() => undefined),
+    ]);
 
     // Set refresh token as HTTP-only cookie
     res.cookie('refreshToken', refreshToken, getCookieOptions(req, 7 * 24 * 60 * 60 * 1000)); // 7 days
     setAccessTokenCookie(req, res, accessToken);
-
-    // Clear login attempts on success
-    await redis.del(attemptKey);
-
-    // Create Redis Session
-    const sessionId = uuidv4();
-    await createSession(sessionId, {
-      userId: user.user_id,
-      rollNo: user.roll_no,
-      email: rollNo.includes('@') ? rollNo : "", // or fetch email from DB if needed
-      ipAddress: ip,
-      userAgent: req.get('user-agent') || 'unknown'
-    });
 
     return res.status(200).json({
       success: true,

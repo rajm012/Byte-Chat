@@ -5,7 +5,7 @@ import { io } from '../index.js';
 import { emitToConversation } from '../socket/index.js';
 import { uploadToCloudinary } from '../utils/cloudinary.util.js';
 import { isUserOnline as isOnlineRedis } from '../services/presence.service.js';
-import { cacheKeys, CACHE_TTL_SECONDS, setCacheJSON } from '../utils/cache.util.js';
+import { cacheKeys, deleteCacheKeys } from '../utils/cache.util.js';
 import { getUserProfileCached } from '../services/userProfileCache.service.js';
 import { getEitherBlockedStatusCached, setEitherBlockedStatusCached } from '../services/blockCache.service.js';
 import { buildMessagesPageCacheKey, bumpMessagesCacheVersion, getCachedMessagesPage, 
@@ -30,74 +30,14 @@ function cursorToString(value: unknown): string | null {
   return null;
 }
 
-async function fetchRegularConversationsFromDb(userId: string): Promise<Array<Record<string, unknown>>> {
-  const result = await pool.query(
-    `SELECT 
-      cc.*,
-      CASE 
-        WHEN cc.user1_id = $1 THEN u2.user_id
-        ELSE u1.user_id
-      END as other_user_id,
-      CASE 
-        WHEN cc.user1_id = $1 THEN u2.name
-        ELSE u1.name
-      END as other_user_name,
-      CASE 
-        WHEN cc.user1_id = $1 THEN u2.dp_url
-        ELSE u1.dp_url
-      END as other_user_dp,
-      CASE 
-        WHEN cc.user1_id = $1 THEN u2.gender
-        ELSE u1.gender
-      END as other_user_gender,
-      lm.encrypted_content as last_message_preview,
-      lm.message_type as last_message_type,
-      lm.created_at as last_message_time,
-      (SELECT COUNT(*) FROM message_status ms
-       JOIN chat_messages cm ON ms.message_id = cm.message_id
-       WHERE cm.conversation_id = cc.conversation_id
-       AND ms.user_id = $1
-       AND ms.status != 'read'
-       AND cm.sender_id != $1) as unread_count
-    FROM chat_conversations cc
-    LEFT JOIN users u1 ON cc.user1_id = u1.user_id
-    LEFT JOIN users u2 ON cc.user2_id = u2.user_id
-    LEFT JOIN LATERAL (
-      SELECT * FROM chat_messages
-      WHERE conversation_id = cc.conversation_id
-      ORDER BY created_at DESC
-      LIMIT 1
-    ) lm ON true
-    WHERE (cc.user1_id = $1 OR cc.user2_id = $1)
-    AND cc.is_blocked = false
-    AND (cc.is_anonymous = false OR cc.is_anonymous IS NULL)
-    AND cc.anonymous_initiator_id IS NULL
-    ORDER BY cc.last_message_at DESC`,
-    [userId]
+// Drop the cached conversation lists; the next GET rebuilds them. (This used
+// to re-run the full conversation-list query for every affected user before
+// the request could respond.)
+async function invalidateConversationListCache(userIds: Array<string | null | undefined>): Promise<void> {
+  const keys = Array.from(
+    new Set(userIds.filter((id): id is string => Boolean(id)).map((id) => cacheKeys.userConversations(String(id))))
   );
-
-  return result.rows as Array<Record<string, unknown>>;
-}
-
-async function warmRegularConversationCacheForUsers(userIds: Array<string | null | undefined>): Promise<void> {
-  const uniqueUserIds = Array.from(
-    new Set(userIds.filter((id): id is string => Boolean(id)).map((id) => String(id)))
-  );
-
-  await Promise.all(
-    uniqueUserIds.map(async (uid) => {
-      try {
-        const rows = await fetchRegularConversationsFromDb(uid);
-        await setCacheJSON(
-          cacheKeys.userConversations(uid),
-          rows,
-          CACHE_TTL_SECONDS.USER_CONVERSATIONS
-        );
-      } catch {
-        // Fail open - write-through refresh is best-effort.
-      }
-    })
-  );
+  await deleteCacheKeys(keys);
 }
 
 async function fetchRegularMessagesPage(params: {
@@ -400,7 +340,7 @@ export async function respondToChatRequest(req: Request, res: Response) {
         );
       }
 
-      await warmRegularConversationCacheForUsers([String(chatRequest.sender_id), String(userId)]);
+      await invalidateConversationListCache([String(chatRequest.sender_id), String(userId)]);
     }
 
     res.json({
@@ -503,7 +443,7 @@ export async function deleteMessage(req: Request, res: Response) {
       );
 
       if (convUsers.rows.length > 0) {
-        await warmRegularConversationCacheForUsers([
+        await invalidateConversationListCache([
           String(convUsers.rows[0].user1_id),
           String(convUsers.rows[0].user2_id),
         ]);
@@ -577,7 +517,7 @@ export async function blockUser(req: Request, res: Response) {
       [userId, conversationId]
     );
 
-    await warmRegularConversationCacheForUsers([String(userId), String(otherUserId)]);
+    await invalidateConversationListCache([String(userId), String(otherUserId)]);
 
     // Emit socket event to notify other user
     emitToConversation(io, conversationId, 'user-blocked', {
@@ -637,7 +577,7 @@ export async function unblockUser(req: Request, res: Response) {
       [conversationId]
     );
 
-    await warmRegularConversationCacheForUsers([String(userId), String(otherUserId)]);
+    await invalidateConversationListCache([String(userId), String(otherUserId)]);
 
     res.json({
       success: true,

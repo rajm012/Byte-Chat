@@ -120,11 +120,11 @@ export async function handleSendMessage(req: Request, res: Response) {
       }
     }
 
-    // One statement instead of connect + BEGIN + INSERT + UPDATE + COMMIT.
-    // A single statement is atomic, and this saves four database round trips.
+    // One statement, no explicit transaction. The database trigger
+    // update_conversation_timestamp sets the conversation's last_message_at,
+    // and auto_create_message_status creates the read-receipt rows.
     const result = await pool.query(
-      `WITH inserted AS (
-      INSERT INTO chat_messages (
+      `INSERT INTO chat_messages (
         conversation_id,
         sender_id,
         message_type,
@@ -140,12 +140,7 @@ export async function handleSendMessage(req: Request, res: Response) {
         key_id,
         parent_message_id
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, false, NULL, $11, $12)
-      RETURNING *
-      ), touched AS (
-        UPDATE chat_conversations SET last_message_at = NOW()
-        WHERE conversation_id = $1
-      )
-      SELECT * FROM inserted`,
+      RETURNING *`,
       [
         conversationId,
         userId,

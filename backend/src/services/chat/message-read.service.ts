@@ -3,7 +3,7 @@ import { pool } from '../../lib/db.js';
 import { ApiError } from '../../utils/error.util.js';
 import { getUserProfileCached } from '../userProfileCache.service.js';
 import { resetUnread } from '../unread.service.js';
-import { warmRegularConversationCacheForUsers } from './conversation.service.js';
+import { invalidateConversationListCache } from './conversation.service.js';
 
 function cursorToString(value: unknown): string | null {
   if (value instanceof Date) {
@@ -143,7 +143,21 @@ export async function handleGetMessages(req: Request, res: Response) {
     const conversation = convCheck.rows[0];
     const otherUserId = conversation.user1_id === userId ? conversation.user2_id : conversation.user1_id;
 
-    const otherUserInfo = await getUserProfileCached(String(otherUserId));
+    const parsedLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+    const searchQuery = typeof q === 'string' ? q.trim() : '';
+    const beforeCursor = typeof before === 'string' && before.trim().length > 0 ? before.trim() : null;
+
+    // Independent lookups: fetch the other user's profile and the messages together.
+    const [otherUserInfo, rowsDesc] = await Promise.all([
+      getUserProfileCached(String(otherUserId)),
+      fetchRegularMessagesPage({
+        conversationId: String(conversationId),
+        userId: String(userId),
+        limit: parsedLimit,
+        before: beforeCursor,
+        searchQuery,
+      }),
+    ]);
     if (!otherUserInfo) {
       throw new ApiError(404, 'Other user not found');
     }
@@ -157,20 +171,6 @@ export async function handleGetMessages(req: Request, res: Response) {
       is_anonymous: false
     };
 
-    const parsedLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
-    const searchQuery = typeof q === 'string' ? q.trim() : '';
-    const beforeCursor = typeof before === 'string' && before.trim().length > 0 ? before.trim() : null;
-
-    // CACHE DISABLED: Always fetch fresh from database to prevent stale messages
-    // This fixes AWS deployment issues where cache invalidation wasn't working
-    const rowsDesc = await fetchRegularMessagesPage({
-      conversationId: String(conversationId),
-      userId: String(userId),
-      limit: parsedLimit,
-      before: beforeCursor,
-      searchQuery,
-    });
-
     const hasMore = rowsDesc.length === parsedLimit;
     const oldestRow = rowsDesc[rowsDesc.length - 1];
     const nextCursor = hasMore ? cursorToString(oldestRow?.created_at) : null;
@@ -182,7 +182,9 @@ export async function handleGetMessages(req: Request, res: Response) {
     };
 
     if (!beforeCursor && searchQuery.length === 0) {
-      await pool.query(
+      // Mark as read and reset the Redis unread counter together, then drop
+      // the cached conversation list so the badge is correct on the next load.
+      await Promise.all([pool.query(
         `UPDATE message_status ms
          SET status = 'read', read_at = NOW()
          FROM chat_messages cm
@@ -192,10 +194,8 @@ export async function handleGetMessages(req: Request, res: Response) {
            AND cm.sender_id != $1
            AND ms.status != 'read'`,
         [userId, conversationId]
-      );
-
-      await resetUnread(userId, conversationId as string);
-      await warmRegularConversationCacheForUsers([String(userId)]);
+      ), resetUnread(userId, conversationId as string)]);
+      await invalidateConversationListCache([String(userId)]);
     }
 
     res.json({

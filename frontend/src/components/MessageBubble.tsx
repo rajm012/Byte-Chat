@@ -212,11 +212,9 @@ export default function MessageBubble({
   //   return messageAge <= 48 * 60 * 60 * 1000;
   // }, [isMyMessage, message.created_at]);
 
+  // "Delete for everyone" is allowed for 48 hours. The time is read when the
+  // delete dialog opens, instead of every bubble running its own timer.
   const [now, setNow] = useState(() => Date.now());
-    useEffect(() => {
-      const interval = setInterval(() => setNow(Date.now()), 60 * 1000);
-      return () => clearInterval(interval);
-    }, []);
 
   const messageAge = now - new Date(message.created_at).getTime();
   const canDeleteForEveryone = isMyMessage && messageAge <= 48 * 60 * 60 * 1000;
@@ -340,7 +338,7 @@ export default function MessageBubble({
           {/* Delete — own messages only */}
           {isMyMessage && (
             <button
-              onClick={(e) => { e.stopPropagation(); setShowDeleteDialog(true); }}
+              onClick={(e) => { e.stopPropagation(); setNow(Date.now()); setShowDeleteDialog(true); }}
               title="Delete"
               className="w-7 h-7 rounded-full glass flex items-center justify-center hover:scale-110 active:scale-95 transition-transform"
               style={{ color: '#EF4444' }}
