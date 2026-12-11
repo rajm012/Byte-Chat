@@ -7,6 +7,7 @@ import { authService } from '@/services/auth.service';
 import { DEGREE_TYPE_OPTIONS, DegreeType } from '@/types/auth.types';
 import { decryptPrivateKey } from '@/utils/e2ee.utils';
 import { generateUserKeyPair, encryptPrivateKey } from '@/utils/e2ee.utils';
+import { getApiErrorMessage } from '@/utils/error.utils';
 import './auth.css';
 import Image from 'next/image';
 
@@ -160,11 +161,7 @@ export default function AuthPage() {
         router.push('/dashboard');
       }
     } catch (err: unknown) {
-      let errorMsg = 'Login failed';
-      if (typeof err === 'object' && err !== null && 'message' in err && typeof (err as { message?: string }).message === 'string') {
-        errorMsg = (err as { message: string }).message;
-      }
-      setError(errorMsg);
+      setError(getApiErrorMessage(err, 'Login failed'));
     } finally {
       setLoading(false);
     }
@@ -210,11 +207,7 @@ export default function AuthPage() {
         setStep('verify');
       }
     } catch (err: unknown) {
-      let errorMsg = 'Sign up failed';
-      if (typeof err === 'object' && err !== null && 'message' in err && typeof (err as { message?: string }).message === 'string') {
-        errorMsg = (err as { message: string }).message;
-      }
-      setError(errorMsg);
+      setError(getApiErrorMessage(err, 'Sign up failed'));
     } finally {
       setLoading(false);
     }
@@ -241,11 +234,7 @@ export default function AuthPage() {
         router.push('/dashboard');
       }
     } catch (err: unknown) {
-      let errorMsg = 'OTP verification failed';
-      if (typeof err === 'object' && err !== null && 'message' in err && typeof (err as { message?: string }).message === 'string') {
-        errorMsg = (err as { message: string }).message;
-      }
-      setError(errorMsg);
+      setError(getApiErrorMessage(err, 'OTP verification failed'));
     } finally {
       setLoading(false);
     }

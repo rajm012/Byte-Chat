@@ -20,7 +20,7 @@ import groupRoutes from './routes/group.routes.js';
 import blockReportRoutes from './routes/block-report.routes.js';
 import messageManagementRoutes from './routes/message-management.routes.js';
 import notificationRoutes from './routes/notification.routes.js';
-import { errorHandler } from './utils/error.util.js';
+import { ApiError, errorHandler } from './utils/error.util.js';
 import { initializeSocket } from './socket/index.js';
 import { clearPollCache } from './services/pollCache.service.js';
 import { startCacheMetricsLogger } from './utils/cache.util.js';
@@ -72,7 +72,9 @@ app.use(cors({
     if (isAllowedOrigin(origin)) {
       callback(null, true);
     } else {
-      callback(new Error('Not allowed by CORS'));
+      // 403, not 500: a blocked origin is a client error, and the error
+      // handler does not log 403s, so rejected origins no longer fill the logs.
+      callback(new ApiError(403, 'Origin not allowed'));
     }
   },
   credentials: true
