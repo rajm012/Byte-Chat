@@ -1,7 +1,7 @@
 import type { Request, Response } from 'express';
 import { pool } from '../../lib/db.js';
 import { ApiError } from '../../utils/error.util.js';
-import { cacheKeys, CACHE_TTL_SECONDS, getCacheJSON, setCacheJSON } from '../../utils/cache.util.js';
+import { cacheKeys, CACHE_TTL_SECONDS, deleteCacheKeys, getCacheJSON, setCacheJSON } from '../../utils/cache.util.js';
 import { sendConditionalJson } from '../../utils/httpCache.util.js';
 import { getEitherBlockedStatusCached, setEitherBlockedStatusCached } from '../blockCache.service.js';
 
@@ -56,25 +56,14 @@ export async function fetchRegularConversationsFromDb(userId: string): Promise<A
   return result.rows as Array<Record<string, unknown>>;
 }
 
-export async function warmRegularConversationCacheForUsers(userIds: Array<string | null | undefined>): Promise<void> {
-  const uniqueUserIds = Array.from(
-    new Set(userIds.filter((id): id is string => Boolean(id)).map((id) => String(id)))
+// Drop the cached conversation lists; the next GET rebuilds them. (This used
+// to re-run the full conversation-list query for every affected user before
+// the request could respond.)
+export async function invalidateConversationListCache(userIds: Array<string | null | undefined>): Promise<void> {
+  const keys = Array.from(
+    new Set(userIds.filter((id): id is string => Boolean(id)).map((id) => cacheKeys.userConversations(String(id))))
   );
-
-  await Promise.all(
-    uniqueUserIds.map(async (uid) => {
-      try {
-        const rows = await fetchRegularConversationsFromDb(uid);
-        await setCacheJSON(
-          cacheKeys.userConversations(uid),
-          rows,
-          CACHE_TTL_SECONDS.USER_CONVERSATIONS
-        );
-      } catch {
-        // Fail open - write-through refresh is best-effort.
-      }
-    })
-  );
+  await deleteCacheKeys(keys);
 }
 
 async function isEitherUserBlocked(userA: string, userB: string): Promise<boolean> {
@@ -155,7 +144,7 @@ export async function handleGetOrCreateConversation(req: Request, res: Response)
     }
 
     if (conversationCreated) {
-      await warmRegularConversationCacheForUsers([String(userId), String(otherUserId)]);
+      await invalidateConversationListCache([String(userId), String(otherUserId)]);
     }
 
     res.status(200).json({
