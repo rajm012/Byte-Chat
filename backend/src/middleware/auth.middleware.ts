@@ -8,7 +8,6 @@ import {
   cacheTokenValidation,
   getCachedTokenValidation,
   getUserAuthVersion,
-  getUserPermissionSetCached,
   getUserTokenRevokeAfter,
   isTokenBlacklisted,
 } from '../services/authCache.service.js';
@@ -19,18 +18,12 @@ interface JwtPayload {
   rollNo: string;
 }
 
-interface AuthenticatedPermissions {
-  globalPermissions: string[];
-  groupRoles: Array<{ groupId: string; isAdmin: boolean; isOwner: boolean }>;
-}
-
 // Extend Express Request type
 declare global {
   namespace Express {
     interface Request {
       user?: JwtPayload;
       session?: any;
-      permissions?: AuthenticatedPermissions;
     }
   }
 }
@@ -86,11 +79,14 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
 
     // 2. Fallback to JWT if no session ID
     if (token) {
-      if (await isTokenBlacklisted(token)) {
+      const [blacklisted, cached] = await Promise.all([
+        isTokenBlacklisted(token),
+        getCachedTokenValidation(token),
+      ]);
+      if (blacklisted) {
         return next(new ApiError(401, 'Token has been revoked'));
       }
 
-      const cached = await getCachedTokenValidation(token);
       if (cached) {
         const [currentAuthVersion, revokeAfter] = await Promise.all([
           getUserAuthVersion(cached.userId),
@@ -103,11 +99,6 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
         }
 
         req.user = { userId: cached.userId, rollNo: cached.rollNo };
-        const permissionSet = await getUserPermissionSetCached(cached.userId);
-        req.permissions = {
-          globalPermissions: permissionSet.globalPermissions,
-          groupRoles: permissionSet.groupRoles,
-        };
         return next();
       }
 
@@ -162,11 +153,6 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
       await cacheTokenValidation(token, decoded, getTokenTtlSeconds(decoded));
 
       req.user = { userId: decoded.userId, rollNo: decoded.rollNo };
-      const permissionSet = await getUserPermissionSetCached(decoded.userId);
-      req.permissions = {
-        globalPermissions: permissionSet.globalPermissions,
-        groupRoles: permissionSet.groupRoles,
-      };
       return next();
     }
 

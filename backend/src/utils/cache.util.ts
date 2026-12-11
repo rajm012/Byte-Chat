@@ -17,11 +17,11 @@ export const cacheKeys = {
   groupPublicKeys: (groupId: string) => `cache:e2ee:group:keys:${groupId}`,
 };
 
-const CACHE_METRICS_HASH_KEY = 'metrics:cache:global';
-const CACHE_METRICS_LOG_EVERY = 50;
-
 let cacheMetricsLoggerStarted = false;
-let lookupCounter = 0;
+
+// Hit/miss counts are kept in memory (they used to cost 3 Redis writes per
+// lookup) and printed by startCacheMetricsLogger.
+const cacheCounts = { lookups: 0, hit: 0, miss: 0, error: 0 };
 
 type CacheLookupResult = 'hit' | 'miss' | 'error';
 
@@ -30,37 +30,22 @@ function readRedisInfoValue(info: string, key: string): string {
   return line?.split(':')[1]?.trim() ?? 'unknown';
 }
 
-async function trackCacheLookup(metricName: string, result: CacheLookupResult): Promise<void> {
-  try {
-    await redis.hincrby(CACHE_METRICS_HASH_KEY, 'lookups_total', 1);
-    await redis.hincrby(CACHE_METRICS_HASH_KEY, `${result}_total`, 1);
-    await redis.hincrby(CACHE_METRICS_HASH_KEY, `${metricName}:${result}`, 1);
-  } catch {
-    // Fail open - metrics should never impact API response path.
-  }
+function trackCacheLookup(result: CacheLookupResult): void {
+  cacheCounts.lookups += 1;
+  cacheCounts[result] += 1;
 }
 
-export async function getCacheJSON<T>(key: string, metricName = 'default'): Promise<T | null> {
+export async function getCacheJSON<T>(key: string, _metricName = 'default'): Promise<T | null> {
   try {
     const raw = await redis.get(key);
-    lookupCounter += 1;
-
     if (!raw) {
-      void trackCacheLookup(metricName, 'miss');
-      if (lookupCounter % CACHE_METRICS_LOG_EVERY === 0) {
-        console.log(`[CACHE] MISS ${metricName} key=${key}`);
-      }
+      trackCacheLookup('miss');
       return null;
     }
-
-    void trackCacheLookup(metricName, 'hit');
-    if (lookupCounter % CACHE_METRICS_LOG_EVERY === 0) {
-      console.log(`[CACHE] HIT ${metricName} key=${key}`);
-    }
-
+    trackCacheLookup('hit');
     return JSON.parse(raw) as T;
   } catch {
-    void trackCacheLookup(metricName, 'error');
+    trackCacheLookup('error');
     return null;
   }
 }
@@ -101,18 +86,7 @@ export function startCacheMetricsLogger(intervalMs = 5 * 60 * 1000): void {
 
   setInterval(async () => {
     try {
-      const [lookupsRaw, hitsRaw, missesRaw, errorsRaw] = await redis.hmget(
-        CACHE_METRICS_HASH_KEY,
-        'lookups_total',
-        'hit_total',
-        'miss_total',
-        'error_total'
-      );
-
-      const lookups = Number(lookupsRaw ?? 0);
-      const hits = Number(hitsRaw ?? 0);
-      const misses = Number(missesRaw ?? 0);
-      const errors = Number(errorsRaw ?? 0);
+      const { lookups, hit: hits, miss: misses, error: errors } = cacheCounts;
       const hitRate = lookups > 0 ? ((hits / lookups) * 100).toFixed(2) : '0.00';
       const [memoryInfo, keyCount] = await Promise.all([
         redis.info('memory'),

@@ -21,7 +21,6 @@ type UserPermissionSet = {
 
 const TOKEN_VALIDATION_TTL_SECONDS = 300;
 const PERMISSION_CACHE_TTL_SECONDS = 180;
-const AUTH_METRICS_KEY = 'auth:metrics:counters';
 
 function sha256(input: string): string {
   return createHash('sha256').update(input).digest('hex');
@@ -56,36 +55,21 @@ function toNumber(value: unknown, fallback = 0): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
-async function incrementAuthMetric(field: string, by = 1): Promise<void> {
-  try {
-    await redis
-      .multi()
-      .hincrby(AUTH_METRICS_KEY, field, by)
-      .hset(AUTH_METRICS_KEY, 'last_updated_at', new Date().toISOString())
-      .exec();
-  } catch {
-    // Fail open.
-  }
-}
 
 export async function getCachedTokenValidation(token: string): Promise<CachedTokenValidation | null> {
   try {
     const raw = await redis.get(tokenValidationKey(token));
     if (!raw) {
-      await incrementAuthMetric('token_validation_cache_miss');
       return null;
     }
 
     const parsed = JSON.parse(raw) as CachedTokenValidation;
     if (!parsed?.userId || !parsed?.rollNo || parsed.type !== 'access') {
-      await incrementAuthMetric('token_validation_cache_corrupt');
       return null;
     }
 
-    await incrementAuthMetric('token_validation_cache_hit');
     return parsed;
   } catch {
-    await incrementAuthMetric('token_validation_cache_error');
     return null;
   }
 }
@@ -112,7 +96,6 @@ export async function cacheTokenValidation(token: string, payload: TokenPayload,
     }
 
     await redis.set(tokenValidationKey(token), JSON.stringify(data), 'EX', normalizedTtl);
-    await incrementAuthMetric('token_validation_cache_write');
   } catch {
     // Fail open: auth cache should not break login path.
   }
@@ -127,7 +110,6 @@ export async function blacklistToken(token: string, ttlSeconds: number, reason?:
       reason: reason || 'revoked',
     });
     await redis.set(tokenBlacklistKey(token), value, 'EX', ttlSeconds);
-    await incrementAuthMetric('token_blacklist_write');
   } catch {
     // Fail open.
   }
@@ -136,10 +118,8 @@ export async function blacklistToken(token: string, ttlSeconds: number, reason?:
 export async function isTokenBlacklisted(token: string): Promise<boolean> {
   try {
     const exists = await redis.exists(tokenBlacklistKey(token));
-    await incrementAuthMetric(exists === 1 ? 'token_blacklist_hit' : 'token_blacklist_miss');
     return exists === 1;
   } catch {
-    await incrementAuthMetric('token_blacklist_error');
     return false;
   }
 }
@@ -156,7 +136,6 @@ export async function getUserAuthVersion(userId: string): Promise<number> {
 export async function bumpUserAuthVersion(userId: string): Promise<number> {
   try {
     const value = await redis.incr(userAuthVersionKey(userId));
-    await incrementAuthMetric('user_auth_version_bump');
     return value;
   } catch {
     return 0;
@@ -190,7 +169,6 @@ export async function getUserPermissionSetCached(userId: string): Promise<UserPe
     if (cached) {
       const parsed = JSON.parse(cached) as UserPermissionSet;
       if (parsed?.userId) {
-        await incrementAuthMetric('permission_cache_hit');
         return parsed;
       }
     }
@@ -198,7 +176,6 @@ export async function getUserPermissionSetCached(userId: string): Promise<UserPe
     // Continue to DB fallback.
   }
 
-  await incrementAuthMetric('permission_cache_miss');
 
   const memberRows = await query<{
     group_id: string;
@@ -224,7 +201,6 @@ export async function getUserPermissionSetCached(userId: string): Promise<UserPe
 
   try {
     await redis.set(key, JSON.stringify(permissionSet), 'EX', PERMISSION_CACHE_TTL_SECONDS);
-    await incrementAuthMetric('permission_cache_write');
   } catch {
     // Ignore cache write failure.
   }
@@ -235,17 +211,8 @@ export async function getUserPermissionSetCached(userId: string): Promise<UserPe
 export async function invalidateUserPermissionCache(userId: string): Promise<void> {
   try {
     await redis.del(permissionKey(userId));
-    await incrementAuthMetric('permission_cache_invalidate');
   } catch {
     // Ignore invalidation failure.
   }
 }
 
-export async function getAuthCacheMetrics(): Promise<Record<string, string>> {
-  try {
-    const metrics = await redis.hgetall(AUTH_METRICS_KEY);
-    return metrics;
-  } catch {
-    return {};
-  }
-}
